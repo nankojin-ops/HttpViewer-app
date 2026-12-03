@@ -277,6 +277,207 @@ describe('1. 構文・静的資産・DOM整合性・GAS廃止チェック', () =
       assert.strictEqual(occurrences.length, 1, `index.html に id="${reqId}" が一意に1つ存在すること`);
     });
   });
+
+  it('モバイル拡大対応: <meta name="viewport"> でズーム制限が解除されていること', () => {
+    const rawHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
+    const html = rawHtml.replace(/<!--[\s\S]*?-->/g, '');
+    const viewportMetaMatch = html.match(/<meta\b[^>]*\bname=["']viewport["'][^>]*>/i);
+    assert.ok(viewportMetaMatch, '<meta name="viewport"> タグが存在すること');
+
+    const contentMatch = viewportMetaMatch[0].match(/\bcontent=["']([^"']+)["']/i);
+    assert.ok(contentMatch, 'viewport メタタグに content 属性が存在すること');
+    const content = contentMatch[1];
+
+    assert.ok(/\bwidth=device-width\b/i.test(content), 'width=device-width を含むこと');
+    assert.ok(/\binitial-scale=1\.0\b/i.test(content), 'initial-scale=1.0 を含むこと');
+    assert.strictEqual(/\buser-scalable\s*=\s*(no|0|false)\b/i.test(content), false, 'user-scalable=no / 0 / false が含まれないこと');
+    assert.strictEqual(/\bmaximum-scale\b/i.test(content), false, 'maximum-scale 制限が含まれないこと');
+  });
+
+  it('モバイル拡大対応: 動的ビューポート高さ・低画面高モーダル・認証オーバーレイの整合が適用されていること', () => {
+    const rawHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
+    const html = rawHtml.replace(/<!--[\s\S]*?-->/g, '');
+    const styleMatch = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/i);
+    assert.ok(styleMatch, '<style> ブロックが存在すること');
+    const styleBody = styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '');
+
+    function extractCssDeclarations(blockBody, propName) {
+      const vals = [];
+      const re = new RegExp(`(?:^|;|\\s)${propName}\\s*:\\s*([^;\\}]+)`, 'gi');
+      let m;
+      while ((m = re.exec(blockBody)) !== null) {
+        vals.push(m[1].trim().toLowerCase());
+      }
+      return vals;
+    }
+
+    function extractMediaBlock(css, headerRegex) {
+      const m = headerRegex.exec(css);
+      if (!m) return null;
+      const startIdx = m.index + m[0].length;
+      let depth = 1;
+      let idx = startIdx;
+      while (idx < css.length && depth > 0) {
+        if (css[idx] === '{') depth++;
+        else if (css[idx] === '}') depth--;
+        idx++;
+      }
+      return css.slice(startIdx, idx - 1);
+    }
+
+    const appVhRuleMatch = styleBody.match(/\.app-viewport-height\s*\{([\s\S]*?)\}/);
+    assert.ok(appVhRuleMatch, '.app-viewport-height が定義されていること');
+    const appHeightVals = extractCssDeclarations(appVhRuleMatch[1], 'height');
+    const appVhIdx = appHeightVals.indexOf('100vh');
+    const appDvhIdx = appHeightVals.indexOf('100dvh');
+    assert.ok(appVhIdx !== -1 && appDvhIdx !== -1 && appVhIdx < appDvhIdx, 'height: 100vh の後に height: 100dvh が定義されていること');
+
+    const modalMaxRuleMatch = styleBody.match(/\.modal-max-height\s*\{([\s\S]*?)\}/);
+    assert.ok(modalMaxRuleMatch, '.modal-max-height が定義されていること');
+    const modalMaxVals = extractCssDeclarations(modalMaxRuleMatch[1], 'max-height');
+    const modalVhIdx = modalMaxVals.indexOf('90vh');
+    const modalDvhIdx = modalMaxVals.indexOf('90dvh');
+    assert.ok(modalVhIdx !== -1 && modalDvhIdx !== -1 && modalVhIdx < modalDvhIdx, 'max-height: 90vh の後に max-height: 90dvh が定義されていること');
+
+    // 低画面高メディアクエリ（BUG-001）検証
+    const lowHeightCss = extractMediaBlock(styleBody, /@media\s*\(\s*max-height\s*:\s*540px\s*\)\s*\{/i);
+    assert.ok(lowHeightCss, '@media (max-height: 540px) ルールが定義されていること');
+    const lowDialogMatch = lowHeightCss.match(/\.folder-modal-dialog\s*\{([\s\S]*?)\}/);
+    assert.ok(lowDialogMatch, '低画面高時に .folder-modal-dialog のスタイルが定義されていること');
+    assert.ok(extractCssDeclarations(lowDialogMatch[1], 'overflow-y').includes('auto'), '低画面高時に .folder-modal-dialog が overflow-y: auto になること');
+    assert.ok(extractCssDeclarations(lowDialogMatch[1], '-webkit-overflow-scrolling').includes('touch'), '低画面高時に .folder-modal-dialog が -webkit-overflow-scrolling: touch を持つこと');
+
+    const lowPanelMatch = lowHeightCss.match(/\.folder-modal-browser-panel[^{]*\{([\s\S]*?)\}/);
+    assert.ok(lowPanelMatch, '低画面高時に .folder-modal-browser-panel のスタイルが定義されていること');
+    assert.ok(extractCssDeclarations(lowPanelMatch[1], 'overflow').includes('visible'), '低画面高時に .folder-modal-browser-panel が overflow: visible になること');
+
+    const lowListMatch = lowHeightCss.match(/\.folder-modal-list-scroll\s*\{([\s\S]*?)\}/);
+    assert.ok(lowListMatch, '低画面高時に .folder-modal-list-scroll のスタイルが定義されていること');
+    const lowListMinH = extractCssDeclarations(lowListMatch[1], 'min-height');
+    assert.ok(lowListMinH.some((v) => parseFloat(v) >= 120), '低画面高時に一覧領域の min-height が 120px 以上確保されること');
+    const lowListMaxH = extractCssDeclarations(lowListMatch[1], 'max-height');
+    assert.ok(lowListMaxH.includes('50vh') && lowListMaxH.includes('50dvh'), '低画面高時に一覧領域の max-height に 50vh / 50dvh が設定されること');
+
+    // HTML コメント・隣接改行に依存しない構造解析で各要素クラスを検証
+    const tagRegex = /<\/?(div|aside|main)\b([^>]*)>/gi;
+    const divStack = [];
+    const byId = new Map();
+    const directFirstChildDivById = new Map();
+    let listPaneParentClasses = null;
+    let m;
+    while ((m = tagRegex.exec(html)) !== null) {
+      const fullTag = m[0];
+      const tagName = m[1].toLowerCase();
+      const attrs = m[2] || '';
+      if (fullTag.startsWith('</')) {
+        if (tagName === 'div' && divStack.length > 0) divStack.pop();
+        continue;
+      }
+      const idMatch = attrs.match(/\bid=["']([^"']+)["']/i);
+      const classMatch = attrs.match(/\bclass=["']([^"']+)["']/i);
+      const id = idMatch ? idMatch[1] : null;
+      const classes = classMatch ? classMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+      if (id) {
+        byId.set(id, { classes, parentDiv: divStack[divStack.length - 1] || null });
+        if (id === 'listPane') {
+          listPaneParentClasses = divStack.length > 0 ? divStack[divStack.length - 1].classes : null;
+        }
+      }
+      if (tagName === 'div') {
+        const parent = divStack[divStack.length - 1];
+        if (parent && parent.id && !directFirstChildDivById.has(parent.id)) {
+          directFirstChildDivById.set(parent.id, classes);
+        }
+        divStack.push({ id, classes });
+      }
+    }
+
+    const bodyMatch = html.match(/<body\b[^>]*\bclass=["']([^"']+)["'][^>]*>/i);
+    assert.ok(bodyMatch, '<body> に class 属性が存在すること');
+    const bodyClasses = bodyMatch[1].trim().split(/\s+/);
+    assert.ok(bodyClasses.includes('app-viewport-height'), '<body> が app-viewport-height を持つこと');
+    assert.strictEqual(bodyClasses.includes('h-screen'), false, '<body> が h-screen を持たないこと');
+
+    assert.ok(listPaneParentClasses, '#listPane を包含するメインレイアウトラッパーが存在すること');
+    assert.ok(listPaneParentClasses.includes('min-h-0'), 'メインレイアウトラッパーが min-h-0 を持つこと');
+
+    const manualModalClasses = directFirstChildDivById.get('manualFolderModal');
+    assert.ok(manualModalClasses, '#manualFolderModal のダイアログ枠が存在すること');
+    assert.ok(manualModalClasses.includes('modal-max-height'), '#manualFolderModal ダイアログ枠が modal-max-height を持つこと');
+    assert.strictEqual(manualModalClasses.includes('max-h-[90vh]'), false, '#manualFolderModal ダイアログ枠が max-h-[90vh] を持たないこと');
+    assert.ok(manualModalClasses.includes('folder-modal-dialog'), '#manualFolderModal ダイアログ枠が folder-modal-dialog を持つこと');
+    assert.strictEqual(manualModalClasses.includes('overflow-hidden'), false, '#manualFolderModal ダイアログ枠に競合する overflow-hidden がないこと');
+
+    const browserPanelInfo = byId.get('folderBrowserPanel');
+    assert.ok(browserPanelInfo, '#folderBrowserPanel が存在すること');
+    assert.ok(browserPanelInfo.classes.includes('folder-modal-browser-panel'), '#folderBrowserPanel が folder-modal-browser-panel を持つこと');
+    assert.strictEqual(browserPanelInfo.classes.includes('overflow-hidden'), false, '#folderBrowserPanel に競合する overflow-hidden がないこと');
+
+    const folderListInfo = byId.get('folderBrowserList');
+    assert.ok(folderListInfo && folderListInfo.parentDiv, '#folderBrowserList の親スクロール枠が存在すること');
+    assert.ok(folderListInfo.parentDiv.classes.includes('folder-modal-list-scroll'), '一覧スクロール枠が folder-modal-list-scroll を持つこと');
+    assert.ok(folderListInfo.parentDiv.classes.includes('overflow-y-auto'), '一覧スクロール枠が overflow-y-auto を持つこと');
+    assert.ok(folderListInfo.parentDiv.classes.includes('touch-scroll'), '一覧スクロール枠が touch-scroll を持つこと');
+
+    const settingsModalClasses = directFirstChildDivById.get('settingsModal');
+    assert.ok(settingsModalClasses, '#settingsModal のダイアログ枠が存在すること');
+    assert.ok(settingsModalClasses.includes('modal-max-height'), '#settingsModal ダイアログ枠が modal-max-height を持つこと');
+    assert.strictEqual(settingsModalClasses.includes('max-h-[90vh]'), false, '#settingsModal ダイアログ枠が max-h-[90vh] を持たないこと');
+    assert.ok(settingsModalClasses.includes('touch-scroll'), '#settingsModal ダイアログ枠が touch-scroll を持つこと');
+
+    const folderManualInfo = byId.get('folderManualPanel');
+    assert.ok(folderManualInfo, '#folderManualPanel が存在すること');
+    assert.ok(folderManualInfo.classes.includes('folder-modal-manual-panel'), '#folderManualPanel が folder-modal-manual-panel を持つこと');
+    assert.ok(folderManualInfo.classes.includes('touch-scroll'), '#folderManualPanel が touch-scroll を持つこと');
+
+    // BUG-002: #authOverlay 縦スクロール対応検証
+    const authOverlayInfo = byId.get('authOverlay');
+    const authOverlayCardClasses = directFirstChildDivById.get('authOverlay');
+    assert.ok(authOverlayInfo && authOverlayCardClasses, '#authOverlay と案内カードが存在すること');
+    assert.ok(authOverlayInfo.classes.includes('overflow-y-auto'), '#authOverlay が overflow-y-auto を持つこと');
+    assert.ok(authOverlayInfo.classes.includes('touch-scroll'), '#authOverlay が touch-scroll を持つこと');
+    assert.strictEqual(authOverlayInfo.classes.includes('items-center'), false, '#authOverlay が items-center（上端クリップ原因）を持たないこと');
+    assert.ok(authOverlayCardClasses.includes('my-auto'), '#authOverlay 内側カードが my-auto を持つこと');
+
+    const submitBtnMatch = html.match(/<button\b[^>]*\bid=["']folderSearchSubmitBtn["'][^>]*>/);
+    assert.ok(submitBtnMatch, '#folderSearchSubmitBtn が存在すること');
+    const submitBtnClasses = submitBtnMatch[0].match(/\bclass=["']([^"']+)["']/)[1].trim().split(/\s+/);
+    assert.ok(submitBtnClasses.includes('self-stretch'), '#folderSearchSubmitBtn が self-stretch を持つこと');
+  });
+
+  it('モバイル拡大対応: 全7テキスト入力欄がモバイル 16px (text-base) + md: ブレークポイントを持つこと', () => {
+    const rawHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
+    const html = rawHtml.replace(/<!--[\s\S]*?-->/g, '');
+    const inputTags = html.match(/<input\b[^>]*>/gi) || [];
+    const inputMap = new Map();
+    inputTags.forEach((tag) => {
+      const idMatch = tag.match(/\bid=["']([^"']+)["']/i);
+      const classMatch = tag.match(/\bclass=["']([^"']+)["']/i);
+      if (idMatch && classMatch) {
+        inputMap.set(idMatch[1], classMatch[1].trim().split(/\s+/));
+      }
+    });
+
+    assert.strictEqual(inputTags.length, 7, 'index.html 内の input 要素が7件であること');
+
+    ['searchInput', 'folderSearchInput', 'folderIdInput'].forEach((id) => {
+      const classes = inputMap.get(id);
+      assert.ok(classes, `#${id} が存在すること`);
+      assert.ok(classes.includes('text-base'), `#${id} が text-base を持つこと`);
+      assert.ok(classes.includes('md:text-sm'), `#${id} が md:text-sm を持つこと`);
+      assert.strictEqual(classes.includes('sm:text-sm'), false, `#${id} が sm:text-sm を持たないこと`);
+      assert.strictEqual(classes.includes('text-xs'), false, `#${id} が text-xs を持たないこと`);
+      assert.strictEqual(classes.includes('text-sm'), false, `#${id} が素の text-sm を持たないこと`);
+    });
+
+    ['configClientId', 'configApiKey', 'configAppId', 'configDefaultFolderId'].forEach((id) => {
+      const classes = inputMap.get(id);
+      assert.ok(classes, `#${id} が存在すること`);
+      assert.ok(classes.includes('text-base'), `#${id} が text-base を持つこと`);
+      assert.ok(classes.includes('md:text-xs'), `#${id} が md:text-xs を持つこと`);
+      assert.strictEqual(classes.includes('text-xs'), false, `#${id} が素の text-xs を持たないこと`);
+    });
+  });
 });
 
 // ====================================================

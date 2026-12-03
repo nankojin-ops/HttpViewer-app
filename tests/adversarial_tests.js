@@ -1121,6 +1121,221 @@ testCase('ADV-CON-007', 'BUG-003回帰: submitManualFolder 通信中のモーダ
   assert.strictEqual(statuses.includes('エラー'), false);
 });
 
+// -----------------------------------------------------------
+// 観点6: モバイル画面拡大・iOS 自動ズーム抑止・プレビュー非改変・低画面高回帰検証
+// -----------------------------------------------------------
+function stripHtmlAndStyleComments(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (m, css) => m.replace(css, css.replace(/\/\*[\s\S]*?\*\//g, '')));
+}
+
+function stripJsComments(code) {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  let canStartRegex = true;
+  while (i < n) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && code[i] !== '\n' && code[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = code[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += code[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === quote) break;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      out += ch;
+      i++;
+      let inCharClass = false;
+      while (i < n) {
+        const c = code[i];
+        out += c;
+        if (c === '\\' && i + 1 < n) {
+          out += code[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '[') inCharClass = true;
+        else if (c === ']') inCharClass = false;
+        else if (c === '/' && !inCharClass) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) {
+      if (/[({\[:,;!?&|^~+\-*%<>=\n]/.test(ch)) {
+        canStartRegex = true;
+      } else if (/[a-zA-Z0-9_$]/.test(ch)) {
+        const prevIdentMatch = out.match(/(?:^|[^a-zA-Z0-9_$])(return|case|throw|typeof|void|delete|in|instanceof|new|else|do)$/);
+        canStartRegex = Boolean(prevIdentMatch);
+      } else {
+        canStartRegex = false;
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
+testCase('ADV-MOB-001', 'ピンチズーム・タッチ操作阻害記述の再混入防止と全入力要素のモバイル 16px 網羅検証', () => {
+  const targets = [
+    'index.html',
+    'config.js',
+    'js/storage.js',
+    'js/folder-resolver.js',
+    'js/config.js',
+    'js/auth.js',
+    'js/drive-api.js',
+    'js/picker.js',
+    'js/app.js'
+  ];
+
+  targets.forEach((rel) => {
+    const raw = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    const content = rel.endsWith('.html') ? stripHtmlAndStyleComments(raw) : stripJsComments(raw);
+    assert.strictEqual(/\buser-scalable\s*=\s*(no|0|false)\b/i.test(content), false, `${rel} に user-scalable=no / 0 / false が含まれないこと`);
+    assert.strictEqual(/\bmaximum-scale\b/i.test(content), false, `${rel} に maximum-scale 制限が含まれないこと`);
+    assert.strictEqual(/touch-action\s*:\s*(none|pan-x|pan-y|pan-left|pan-right|pan-up|pan-down)\b/i.test(content), false, `${rel} にズーム阻害 touch-action CSS が含まれないこと`);
+    assert.strictEqual(/\btouch-(none|pan-x|pan-y|pan-left|pan-right|pan-up|pan-down)\b/.test(content), false, `${rel} に Tailwind ズーム阻害クラス (touch-none / touch-pan-*) が含まれないこと`);
+    assert.strictEqual(/\.touchAction\s*=\s*(?!['"](auto|manipulation|pinch-zoom)['"])/i.test(content), false, `${rel} に JS による touchAction 制限代入が含まれないこと`);
+    assert.strictEqual(/\b(gesturestart|gesturechange|gestureend)\b/i.test(content), false, `${rel} に gesture* イベント抑止記述が含まれないこと`);
+    assert.strictEqual(/addEventListener\s*\(\s*['"]touch(start|move)['"][\s\S]{0,200}preventDefault\s*\(/i.test(content), false, `${rel} に touchstart/touchmove の preventDefault 抑止が含まれないこと`);
+  });
+
+  const cleanHtml = stripHtmlAndStyleComments(fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8'));
+  const formControls = cleanHtml.match(/<(input|textarea|select)\b[^>]*>/gi) || [];
+  assert.ok(formControls.length >= 7, 'index.html 内の全入力要素 (input/textarea/select) が抽出されていること');
+
+  const mobileShrinkSizeClassRe = /^(?:(?:sm|max-sm|max-md):)?text-(?:xs|sm|\[[^\]]+\])$/;
+  formControls.forEach((tag) => {
+    const idMatch = tag.match(/\bid=["']([^"']+)["']/i);
+    const label = idMatch ? `#${idMatch[1]}` : tag;
+    const classMatch = tag.match(/\bclass=["']([^"']+)["']/i);
+    assert.ok(classMatch, `${label} に class 属性が存在すること`);
+    const classes = classMatch[1].trim().split(/\s+/).filter(Boolean);
+    assert.ok(classes.includes('text-base'), `${label} にモバイル 16px 用 text-base が付与されていること`);
+    assert.strictEqual(
+      classes.some((c) => mobileShrinkSizeClassRe.test(c) || /^sm:text-/.test(c)),
+      false,
+      `${label} に 768px 未満で文字サイズを縮小・上書きするクラス (text-xs/text-sm/sm:text-*/max-md:text-*) が混入していないこと`
+    );
+  });
+});
+
+testCase('ADV-MOB-002', 'プレビュー iframe sandbox 不変性および DomUiAdapter.setPreviewContent の生 HTML 非改変検証', () => {
+  const html = stripHtmlAndStyleComments(fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8'));
+  const iframeMatch = html.match(/<iframe\b[^>]*\bid=["']previewFrame["'][^>]*>/i);
+  assert.ok(iframeMatch, '<iframe id="previewFrame"> が存在すること');
+  const sandboxMatch = iframeMatch[0].match(/\bsandbox=["']([^"']+)["']/i);
+  assert.ok(sandboxMatch, 'previewFrame に sandbox 属性が存在すること');
+  assert.strictEqual(sandboxMatch[1], 'allow-scripts allow-forms allow-same-origin', 'sandbox 属性が不変であること');
+
+  const elements = new Map();
+  const mockFrame = { srcdoc: '' };
+  elements.set('previewFrame', mockFrame);
+  const mockDoc = {
+    getElementById: (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, {
+          innerHTML: '',
+          textContent: '',
+          value: '',
+          disabled: false,
+          classList: { add: () => {}, remove: () => {}, contains: () => false }
+        });
+      }
+      return elements.get(id);
+    },
+    querySelectorAll: () => []
+  };
+
+  const domUi = createDomUiAdapter(mockDoc);
+  const rawHtml = '<!DOCTYPE html><html><head><meta name="viewport" content="width=1200"><style>body{width:1200px;}</style></head><body><h1>PC Layout</h1><script>window.__rawCheck=true;</script></body></html>';
+  domUi.setPreviewContent(rawHtml);
+  assert.strictEqual(mockFrame.srcdoc, rawHtml, 'setPreviewContent が生 HTML 文字列を一切改変せず srcdoc へ設定すること');
+
+  domUi.resetPreview();
+  assert.strictEqual(mockFrame.srcdoc, '', 'resetPreview で srcdoc が空文字にリセットされること');
+});
+
+testCase('ADV-MOB-003', 'BUG-001/BUG-002回帰: 低画面高時における #manualFolderModal 一覧潰れ・#authOverlay 上端クリップ防止構造の検証', () => {
+  const html = stripHtmlAndStyleComments(fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8'));
+  const tagRegex = /<\/?(div|aside|main)\b([^>]*)>/gi;
+  const divStack = [];
+  const byId = new Map();
+  const directFirstChildDivById = new Map();
+  let m;
+  while ((m = tagRegex.exec(html)) !== null) {
+    const fullTag = m[0];
+    const tagName = m[1].toLowerCase();
+    const attrs = m[2] || '';
+    if (fullTag.startsWith('</')) {
+      if (tagName === 'div' && divStack.length > 0) divStack.pop();
+      continue;
+    }
+    const idMatch = attrs.match(/\bid=["']([^"']+)["']/i);
+    const classMatch = attrs.match(/\bclass=["']([^"']+)["']/i);
+    const id = idMatch ? idMatch[1] : null;
+    const classes = classMatch ? classMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+    if (id) {
+      byId.set(id, { classes, parentDiv: divStack[divStack.length - 1] || null });
+    }
+    if (tagName === 'div') {
+      const parent = divStack[divStack.length - 1];
+      if (parent && parent.id && !directFirstChildDivById.has(parent.id)) {
+        directFirstChildDivById.set(parent.id, classes);
+      }
+      divStack.push({ id, classes });
+    }
+  }
+
+  // BUG-001 回帰: ダイアログ枠・パネルの overflow-hidden 競合不在と一覧最小高さメディアクエリ確認
+  const modalDialogClasses = directFirstChildDivById.get('manualFolderModal') || [];
+  assert.ok(modalDialogClasses.includes('folder-modal-dialog'), '#manualFolderModal ダイアログ枠が folder-modal-dialog を持つこと');
+  assert.strictEqual(modalDialogClasses.includes('overflow-hidden'), false, '#manualFolderModal ダイアログ枠に低画面高スクロールを阻害する overflow-hidden がないこと');
+  const browserPanel = byId.get('folderBrowserPanel');
+  assert.ok(browserPanel && browserPanel.classes.includes('folder-modal-browser-panel'), '#folderBrowserPanel が folder-modal-browser-panel を持つこと');
+  assert.strictEqual(browserPanel.classes.includes('overflow-hidden'), false, '#folderBrowserPanel に overflow-hidden がないこと');
+  const listParent = byId.get('folderBrowserList') && byId.get('folderBrowserList').parentDiv;
+  assert.ok(listParent && listParent.classes.includes('folder-modal-list-scroll') && listParent.classes.includes('overflow-y-auto'), '一覧枠が folder-modal-list-scroll と overflow-y-auto を持つこと');
+
+  // BUG-002 回帰: #authOverlay に items-center が再混入せず overflow-y-auto + my-auto 構成が維持されていること
+  const authOverlay = byId.get('authOverlay');
+  const authCardClasses = directFirstChildDivById.get('authOverlay') || [];
+  assert.ok(authOverlay && authOverlay.classes.includes('overflow-y-auto') && authOverlay.classes.includes('touch-scroll'), '#authOverlay が overflow-y-auto touch-scroll を持つこと');
+  assert.strictEqual(authOverlay.classes.includes('items-center'), false, '#authOverlay に上端クリップの原因となる items-center が混入していないこと');
+  assert.ok(authCardClasses.includes('my-auto'), '#authOverlay 内側カードが my-auto を持つこと');
+});
+
 // ====================================================
 // 実行
 // ====================================================

@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>HTML Viewer &amp; Search</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Google API Loader for Google Picker -->
@@ -29,9 +29,53 @@
     .touch-scroll {
       -webkit-overflow-scrolling: touch;
     }
+    /* 動的ビューポート高さ対応（dvh 非対応ブラウザ向け vh フォールバック付き） */
+    .app-viewport-height {
+      height: 100vh;
+      height: 100dvh;
+    }
+    .modal-max-height {
+      max-height: 90vh;
+      max-height: 90dvh;
+    }
+    /* 低画面高（仮想キーボード展開・横向きスマホ等）での統合フォルダモーダル潰れ・クリップ防止 */
+    .folder-modal-dialog {
+      overflow: hidden;
+    }
+    .folder-modal-browser-panel,
+    .folder-modal-manual-panel {
+      flex: 1 1 0%;
+      min-height: 0;
+    }
+    .folder-modal-browser-panel {
+      overflow: hidden;
+    }
+    .folder-modal-list-scroll {
+      flex: 1 1 0%;
+      min-height: 0;
+    }
+    @media (max-height: 540px) {
+      .folder-modal-dialog {
+        overflow-x: hidden;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      .folder-modal-browser-panel,
+      .folder-modal-manual-panel {
+        flex: 0 0 auto;
+        min-height: auto;
+        overflow: visible;
+      }
+      .folder-modal-list-scroll {
+        flex: 0 0 auto;
+        min-height: 120px;
+        max-height: 50vh;
+        max-height: 50dvh;
+      }
+    }
   </style>
 </head>
-<body class="bg-slate-100 text-slate-800 h-screen flex flex-col font-sans overflow-hidden">
+<body class="bg-slate-100 text-slate-800 app-viewport-height flex flex-col font-sans overflow-hidden">
 
   <!-- ヘッダー -->
   <header class="bg-white border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3 flex items-center justify-between shadow-sm z-40 flex-shrink-0 gap-2">
@@ -110,7 +154,7 @@
   </div>
 
   <!-- メインレイアウト（PC: 2ペイン / スマホ: 画面排他切り替え） -->
-  <div class="flex-1 flex overflow-hidden relative">
+  <div class="flex-1 min-h-0 flex overflow-hidden relative">
 
     <!-- 左ペイン：検索・ファイル一覧 -->
     <aside
@@ -124,7 +168,7 @@
             type="text"
             id="searchInput"
             placeholder="ファイル名・本文を検索..."
-            class="w-full pl-9 pr-9 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all shadow-sm"
+            class="w-full pl-9 pr-9 py-2 text-base md:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all shadow-sm"
           >
           <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -223,8 +267,8 @@
     </main>
 
     <!-- 未設定・サインイン案内オーバーレイ（メイン領域を覆い、ヘッダーとモーダルは操作可能） -->
-    <div id="authOverlay" class="hidden absolute inset-0 bg-slate-100/95 backdrop-blur-sm z-20 flex items-center justify-center p-4">
-      <div class="bg-white border border-slate-200 rounded-2xl shadow-lg max-w-md w-full p-6 sm:p-8 text-center">
+    <div id="authOverlay" class="hidden absolute inset-0 bg-slate-100/95 backdrop-blur-sm z-20 flex justify-center overflow-y-auto touch-scroll p-4">
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-lg max-w-md w-full p-6 sm:p-8 text-center my-auto">
 
         <!-- 未設定時 (UNCONFIGURED) -->
         <div id="authOverlayUnconfigured" class="hidden">
@@ -288,7 +332,7 @@
 
   <!-- 統合フォルダ選択モーダル（アプリ内 Drive フォルダブラウザ + ID/URL 直接入力 + Google Picker 任意補助） -->
   <div id="manualFolderModal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm hidden flex items-center justify-center p-2 sm:p-4 z-50">
-    <div class="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+    <div class="bg-white rounded-xl shadow-xl max-w-2xl w-full modal-max-height flex flex-col folder-modal-dialog">
       <!-- ヘッダー（固定） -->
       <div class="flex items-center justify-between px-4 py-3 sm:px-5 sm:py-3.5 border-b border-slate-200 flex-shrink-0">
         <h3 class="text-sm sm:text-base font-bold text-slate-800">フォルダを選択</h3>
@@ -318,7 +362,7 @@
       </div>
 
       <!-- タブ1: アプリ内フォルダブラウザ -->
-      <div id="folderBrowserPanel" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div id="folderBrowserPanel" class="flex flex-col folder-modal-browser-panel">
         <!-- 空間切替・検索・パンくず（固定） -->
         <div class="flex-shrink-0 px-3 sm:px-5 pt-3 pb-2 border-b border-slate-100 space-y-2 bg-white">
           <div class="grid grid-cols-3 gap-1.5">
@@ -356,7 +400,7 @@
                 type="text"
                 id="folderSearchInput"
                 placeholder="フォルダ名で検索..."
-                class="w-full pl-8 pr-8 py-1.5 text-xs sm:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                class="w-full pl-8 pr-8 py-1.5 text-base md:text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               >
               <button
                 id="clearFolderSearchBtn"
@@ -373,7 +417,7 @@
             <button
               id="folderSearchSubmitBtn"
               type="button"
-              class="px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors flex-shrink-0 whitespace-nowrap"
+              class="self-stretch px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors flex-shrink-0 whitespace-nowrap"
             >
               検索
             </button>
@@ -385,7 +429,7 @@
         </div>
 
         <!-- フォルダ一覧リスト（ここだけ内部スクロール） -->
-        <div class="flex-1 min-h-0 overflow-y-auto touch-scroll px-3 sm:px-5 py-2">
+        <div class="folder-modal-list-scroll overflow-y-auto touch-scroll px-3 sm:px-5 py-2">
           <div id="folderBrowserList" class="divide-y divide-slate-100">
             <!-- JS でフォルダ一覧を描画 -->
           </div>
@@ -402,7 +446,7 @@
       </div>
 
       <!-- タブ2: ID / URL 直接入力 -->
-      <div id="folderManualPanel" class="hidden flex-1 min-h-0 overflow-y-auto p-4 sm:p-5">
+      <div id="folderManualPanel" class="hidden folder-modal-manual-panel overflow-y-auto touch-scroll p-4 sm:p-5">
         <p class="text-xs text-slate-600 mb-3 leading-relaxed">
           閲覧したい Google ドライブのフォルダ ID、またはフォルダ URL を直接入力してください。
         </p>
@@ -410,7 +454,7 @@
           type="text"
           id="folderIdInput"
           placeholder="フォルダID または URL を入力"
-          class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 mb-3"
+          class="w-full px-3 py-2 text-base md:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 mb-3"
         >
         <p class="text-[11px] text-slate-400 leading-relaxed">
           例: <code class="bg-slate-100 px-1 py-0.5 rounded">1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs7</code> または <code class="bg-slate-100 px-1 py-0.5 rounded break-all">https://drive.google.com/drive/folders/...</code>
@@ -462,7 +506,7 @@
 
   <!-- GCP 接続設定モーダル（B-1 ハイブリッド方式） -->
   <div id="settingsModal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
-    <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-5 sm:p-6 max-h-[90vh] overflow-y-auto">
+    <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-5 sm:p-6 modal-max-height overflow-y-auto touch-scroll">
       <div class="flex items-center justify-between mb-3">
         <h3 class="text-base font-bold text-slate-900">GCP 接続設定</h3>
         <button id="closeSettingsModalBtn" type="button" class="text-slate-400 hover:text-slate-600" aria-label="設定を閉じる">
@@ -489,7 +533,7 @@
             type="text"
             id="configClientId"
             placeholder="例: 1234567890-xxxx.apps.googleusercontent.com"
-            class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="w-full px-3 py-2 text-base md:text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
         </div>
 
@@ -504,7 +548,7 @@
             type="text"
             id="configApiKey"
             placeholder="AIza..."
-            class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="w-full px-3 py-2 text-base md:text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
           <p class="mt-1 text-[11px] text-slate-400">未設定でも「アプリ内フォルダブラウザ」および「ID / URL 直接入力」により問題なく利用できます。</p>
         </div>
@@ -520,7 +564,7 @@
             type="text"
             id="configAppId"
             placeholder="例: 123456789012"
-            class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="w-full px-3 py-2 text-base md:text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
         </div>
 
@@ -535,7 +579,7 @@
             type="text"
             id="configDefaultFolderId"
             placeholder="フォルダID または https://drive.google.com/drive/folders/..."
-            class="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="w-full px-3 py-2 text-base md:text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
         </div>
       </div>
