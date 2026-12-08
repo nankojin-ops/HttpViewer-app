@@ -14,3 +14,7 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+# Antigravity Quality Harness (auto-managed)
+review.diff
+**/review.diff
+artifacts/agent-quality/

@@ -15,6 +15,7 @@ const AppConfigProvider = require(path.join(ROOT_DIR, 'js/config.js'));
 const { createAuthService } = require(path.join(ROOT_DIR, 'js/auth.js'));
 const DriveApi = require(path.join(ROOT_DIR, 'js/drive-api.js'));
 const { createPickerService } = require(path.join(ROOT_DIR, 'js/picker.js'));
+const PreviewStabilizer = require(path.join(ROOT_DIR, 'js/preview-stabilizer.js'));
 const { createAppController, createDomUiAdapter, escapeHtml } = require(path.join(ROOT_DIR, 'js/app.js'));
 
 let passCount = 0;
@@ -187,6 +188,7 @@ testCase('ADV-SEC-002', '全配信静的ファイルに client_secret や GAS �
     'js/auth.js',
     'js/drive-api.js',
     'js/picker.js',
+    'js/preview-stabilizer.js',
     'js/app.js'
   ];
 
@@ -1216,6 +1218,7 @@ testCase('ADV-MOB-001', 'ピンチズーム・タッチ操作阻害記述の再�
     'js/auth.js',
     'js/drive-api.js',
     'js/picker.js',
+    'js/preview-stabilizer.js',
     'js/app.js'
   ];
 
@@ -1334,6 +1337,507 @@ testCase('ADV-MOB-003', 'BUG-001/BUG-002回帰: 低画面高時における #man
   assert.ok(authOverlay && authOverlay.classes.includes('overflow-y-auto') && authOverlay.classes.includes('touch-scroll'), '#authOverlay が overflow-y-auto touch-scroll を持つこと');
   assert.strictEqual(authOverlay.classes.includes('items-center'), false, '#authOverlay に上端クリップの原因となる items-center が混入していないこと');
   assert.ok(authCardClasses.includes('my-auto'), '#authOverlay 内側カードが my-auto を持つこと');
+});
+
+// -----------------------------------------------------------
+// 観点7: プレビュー安定化モジュールの境界・セキュリティ・DoS・競合・フォールバック検証
+// -----------------------------------------------------------
+function createAdversarialMiniDom(options = {}) {
+  const styleMap = new Map();
+  let innerHtmlAssignments = 0;
+  let scriptTagCreations = 0;
+
+  function makeEl(tagName) {
+    const tag = String(tagName).toUpperCase();
+    if (tag === 'SCRIPT') scriptTagCreations++;
+    const attrs = new Map();
+    const style = {};
+    let textContent = '';
+    let rect = { width: 320, height: 30, left: 0, right: 320, top: 0, bottom: 30 };
+
+    const el = {
+      nodeType: 1,
+      tagName: tag,
+      parentNode: null,
+      childNodes: [],
+      get children() { return this.childNodes.filter((c) => c.nodeType === 1); },
+      get firstChild() { return this.childNodes[0] || null; },
+      style,
+      clientWidth: 320,
+      scrollWidth: 320,
+      open: tag === 'DETAILS' ? false : undefined,
+      offsetParent: (tag === 'BODY' || tag === 'HTML') ? null : {},
+      get id() { return attrs.get('id') || ''; },
+      set id(v) { if (!v) attrs.delete('id'); else attrs.set('id', String(v)); },
+      get hidden() { return attrs.has('hidden'); },
+      set hidden(v) { if (v) attrs.set('hidden', ''); else attrs.delete('hidden'); },
+      get textContent() { return textContent; },
+      set textContent(v) { textContent = String(v); },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { innerHtmlAssignments++; },
+      getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+      setAttribute(n, v) { attrs.set(n, String(v)); },
+      removeAttribute(n) { attrs.delete(n); },
+      hasAttribute(n) { return attrs.has(n); },
+      appendChild(c) {
+        if (c.parentNode) c.parentNode.removeChild(c);
+        c.parentNode = this;
+        this.childNodes.push(c);
+        return c;
+      },
+      insertBefore(n, ref) {
+        if (!ref) return this.appendChild(n);
+        if (n.parentNode) n.parentNode.removeChild(n);
+        const i = this.childNodes.indexOf(ref);
+        if (i < 0) return this.appendChild(n);
+        n.parentNode = this;
+        this.childNodes.splice(i, 0, n);
+        return n;
+      },
+      removeChild(c) {
+        const i = this.childNodes.indexOf(c);
+        if (i >= 0) {
+          this.childNodes.splice(i, 1);
+          c.parentNode = null;
+        }
+        return c;
+      },
+      getBoundingClientRect() { return Object.assign({}, rect); },
+      setRect(r) { rect = r; },
+      setCs(cs) {
+        styleMap.set(el, Object.assign({
+          display: tag === 'TABLE' ? 'table' : 'block',
+          position: 'static',
+          overflowX: 'visible',
+          minWidth: 'auto',
+          whiteSpace: 'normal',
+          paddingLeft: '0px',
+          paddingRight: '0px',
+          marginLeft: '0px',
+          marginRight: '0px'
+        }, cs));
+      }
+    };
+    el.setCs({});
+    return el;
+  }
+
+  const documentElement = makeEl('HTML');
+  const head = options.withoutHead ? null : makeEl('HEAD');
+  const body = options.withoutBody ? null : makeEl('BODY');
+  if (head) documentElement.appendChild(head);
+  if (body) documentElement.appendChild(body);
+  documentElement.clientWidth = 375;
+  documentElement.setRect({ width: 375, height: 800, left: 0, right: 375, top: 0, bottom: 800 });
+  if (body) {
+    body.clientWidth = 375;
+    body.setRect({ width: 375, height: 800, left: 0, right: 375, top: 0, bottom: 800 });
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    documentElement: options.withoutRoot ? null : documentElement,
+    head,
+    body: options.withoutRoot ? null : body,
+    createElement: makeEl,
+    getComputedStyle: (el) => styleMap.get(el) || {},
+    querySelectorAll(sel) {
+      const m = sel.trim().match(/^([a-z0-9*]+)?(?:\[([a-z0-9_-]+)(?:=["']([^"']*)["'])?\])?$/i);
+      const out = [];
+      const root = doc.documentElement || doc.body;
+      if (!m || !root) return out;
+      const reqTag = m[1] ? m[1].toUpperCase() : null;
+      const reqAttr = m[2] || null;
+      const reqVal = m[3];
+      (function walk(node) {
+        if (!node || node.nodeType !== 1) return;
+        let ok = true;
+        if (reqTag && reqTag !== '*' && node.tagName !== reqTag) ok = false;
+        if (ok && reqAttr) {
+          if (!node.hasAttribute(reqAttr)) ok = false;
+          else if (reqVal !== undefined && node.getAttribute(reqAttr) !== reqVal) ok = false;
+        }
+        if (ok) out.push(node);
+        for (const c of node.children) walk(c);
+      })(root);
+      return out;
+    },
+    querySelector(sel) { return doc.querySelectorAll(sel)[0] || null; },
+    getElementById(id) {
+      const root = doc.documentElement || doc.body;
+      if (!root) return null;
+      let hit = null;
+      (function walk(node) {
+        if (!node || node.nodeType !== 1 || hit) return;
+        if (node.id === id) { hit = node; return; }
+        for (const c of node.children) walk(c);
+      })(root);
+      return hit;
+    },
+    addEventListener(type, fn, cap) {
+      const k = `${type}:${Boolean(cap)}`;
+      if (!docListeners.has(k)) docListeners.set(k, []);
+      docListeners.get(k).push(fn);
+    },
+    removeEventListener(type, fn, cap) {
+      const k = `${type}:${Boolean(cap)}`;
+      if (docListeners.has(k)) docListeners.set(k, docListeners.get(k).filter((f) => f !== fn));
+    },
+    getListenerCount(type, cap) {
+      return (docListeners.get(`${type}:${Boolean(cap)}`) || []).length;
+    }
+  };
+
+  doc.defaultView = {
+    innerWidth: 375,
+    getComputedStyle: doc.getComputedStyle,
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  return {
+    doc,
+    head,
+    body,
+    documentElement,
+    makeEl,
+    getSpies: () => ({ innerHtmlAssignments, scriptTagCreations })
+  };
+}
+
+testCase('ADV-PRV-001', 'クロスオリジン SecurityError・contentDocument===null・getComputedStyle 不在で例外を送出せず IDLE へ安全遷移すること', () => {
+  // 1) contentDocument getter が SecurityError を throw するフレーム
+  const listeners1 = {};
+  const throwingFrame = {
+    srcdoc: '<html><body><p>cross</p></body></html>',
+    get contentDocument() {
+      const err = new Error('Blocked a frame with origin from accessing a cross-origin frame.');
+      err.name = 'SecurityError';
+      throw err;
+    },
+    addEventListener(type, fn) { listeners1[type] = fn; },
+    removeEventListener(type, fn) { if (listeners1[type] === fn) delete listeners1[type]; }
+  };
+  const h1 = PreviewStabilizer.attachPreviewFrame(throwingFrame);
+  assert.doesNotThrow(() => listeners1.load());
+  assert.strictEqual(h1.refresh(), null);
+  assert.strictEqual(h1.getStats(), null);
+  h1.destroy();
+
+  // 2) アクティブ状態から途中クロスオリジン化したフレーム -> refresh() でリスナー解放・IDLE遷移
+  const dom = createAdversarialMiniDom();
+  let crossOriginNow = false;
+  let loadCb = null;
+  const switchingFrame = {
+    srcdoc: '<html><body><p>same</p></body></html>',
+    get contentDocument() {
+      if (crossOriginNow) throw new Error('SecurityError');
+      return dom.doc;
+    },
+    get contentWindow() {
+      if (crossOriginNow) throw new Error('SecurityError');
+      return dom.doc.defaultView;
+    },
+    addEventListener(t, fn) { if (t === 'load') loadCb = fn; },
+    removeEventListener(t, fn) { if (t === 'load' && loadCb === fn) loadCb = null; }
+  };
+  const h2 = PreviewStabilizer.attachPreviewFrame(switchingFrame);
+  loadCb();
+  assert.strictEqual(dom.doc.getListenerCount('toggle', true), 1);
+
+  crossOriginNow = true;
+  assert.doesNotThrow(() => h2.refresh());
+  assert.strictEqual(h2.getStats(), null);
+  assert.strictEqual(dom.doc.getListenerCount('toggle', true), 0, 'SecurityError 発生時に旧文書リスナーが確実に解放されること');
+  h2.destroy();
+
+  // 3) contentDocument === null および getComputedStyle 不在環境
+  const nullFrame = {
+    srcdoc: '<html></html>',
+    contentDocument: null,
+    addEventListener(t, fn) { if (t === 'load') loadCb = fn; },
+    removeEventListener() {}
+  };
+  const h3 = PreviewStabilizer.attachPreviewFrame(nullFrame);
+  assert.doesNotThrow(() => loadCb());
+  assert.strictEqual(h3.getStats(), null);
+  h3.destroy();
+
+  const noCsDoc = { body: { tagName: 'BODY' }, documentElement: { tagName: 'HTML' } };
+  const noCsRes = PreviewStabilizer.stabilizeDocument(noCsDoc);
+  assert.strictEqual(noCsRes.applied, false);
+  assert.strictEqual(noCsRes.skippedReason, 'NO_COMPUTED_STYLE');
+});
+
+testCase('ADV-PRV-002', 'BFS 上限境界 (4999 / 5000 / 5001 / 10000 要素) と枝刈り DoS 耐性の厳密検証', () => {
+  function buildDomWithExactCount(totalElements) {
+    const dom = createAdversarialMiniDom();
+    // rootEl = body が 1 要素目なので残りを body 直下＋末尾超過テーブルで構成
+    for (let i = 1; i < totalElements - 1; i++) {
+      const sp = dom.makeEl('SPAN');
+      dom.body.appendChild(sp);
+    }
+    let lastTable = null;
+    if (totalElements >= 2) {
+      lastTable = dom.makeEl('TABLE');
+      lastTable.scrollWidth = 700;
+      lastTable.setRect({ width: 700, height: 40, left: 0, right: 700, top: 0, bottom: 40 });
+      dom.body.appendChild(lastTable);
+    }
+    return { dom, lastTable };
+  }
+
+  // 4,999 要素 -> truncated: false
+  const d4999 = buildDomWithExactCount(4999);
+  const r4999 = PreviewStabilizer.stabilizeDocument(d4999.dom.doc, { windowObj: d4999.dom.doc.defaultView });
+  assert.strictEqual(r4999.scannedCount, 4999);
+  assert.strictEqual(r4999.truncated, false);
+  assert.strictEqual(d4999.lastTable.parentNode.getAttribute('data-hv-table-wrapper'), '1');
+
+  // 5,000 要素 -> truncated: false（上限ちょうど完了）
+  const d5000 = buildDomWithExactCount(5000);
+  const r5000 = PreviewStabilizer.stabilizeDocument(d5000.dom.doc, { windowObj: d5000.dom.doc.defaultView });
+  assert.strictEqual(r5000.scannedCount, 5000);
+  assert.strictEqual(r5000.truncated, false);
+  assert.strictEqual(d5000.lastTable.parentNode.getAttribute('data-hv-table-wrapper'), '1');
+
+  // 5,001 要素 -> scannedCount === 5000, truncated === true, 5001 番目は未走査
+  const d5001 = buildDomWithExactCount(5001);
+  const r5001 = PreviewStabilizer.stabilizeDocument(d5001.dom.doc, { windowObj: d5001.dom.doc.defaultView });
+  assert.strictEqual(r5001.scannedCount, 5000);
+  assert.strictEqual(r5001.truncated, true);
+  assert.strictEqual(d5001.lastTable.getAttribute('data-hv-scroll-table'), null);
+  assert.strictEqual(d5001.lastTable.parentNode, d5001.dom.body);
+
+  // 10,000 要素 -> 高速打ち切り (scannedCount === 5000, truncated === true)
+  const d10000 = buildDomWithExactCount(10000);
+  const t0 = Date.now();
+  const r10000 = PreviewStabilizer.stabilizeDocument(d10000.dom.doc, { windowObj: d10000.dom.doc.defaultView });
+  const elapsed = Date.now() - t0;
+  assert.strictEqual(r10000.scannedCount, 5000);
+  assert.strictEqual(r10000.truncated, true);
+  assert.ok(elapsed < 1000, `10000 要素でも高速完了すること (実測 ${elapsed}ms)`);
+
+  // 先頭に大量子孫の枝刈り要素群 (SVG/SCRIPT/STYLE/TEMPLATE/NOSCRIPT/display:none/閉鎖DETAILS 計6000超) を置いても後続要素まで到達すること
+  const dPrune = createAdversarialMiniDom();
+  const svg = dPrune.makeEl('SVG');
+  const scriptEl = dPrune.makeEl('SCRIPT');
+  const styleEl = dPrune.makeEl('STYLE');
+  const templateEl = dPrune.makeEl('TEMPLATE');
+  const noscriptEl = dPrune.makeEl('NOSCRIPT');
+  const hiddenDiv = dPrune.makeEl('DIV');
+  hiddenDiv.setCs({ display: 'none' });
+  const closedDetails = dPrune.makeEl('DETAILS');
+  closedDetails.open = false;
+  const summary = dPrune.makeEl('SUMMARY');
+  closedDetails.appendChild(summary);
+  for (let i = 0; i < 900; i++) {
+    svg.appendChild(dPrune.makeEl('PATH'));
+    scriptEl.appendChild(dPrune.makeEl('DIV'));
+    styleEl.appendChild(dPrune.makeEl('DIV'));
+    templateEl.appendChild(dPrune.makeEl('SPAN'));
+    noscriptEl.appendChild(dPrune.makeEl('P'));
+    hiddenDiv.appendChild(dPrune.makeEl('SPAN'));
+    closedDetails.appendChild(dPrune.makeEl('DIV'));
+  }
+  const trailingTable = dPrune.makeEl('TABLE');
+  trailingTable.scrollWidth = 700;
+  trailingTable.setRect({ width: 700, height: 40, left: 0, right: 700, top: 0, bottom: 40 });
+  dPrune.body.appendChild(svg);
+  dPrune.body.appendChild(scriptEl);
+  dPrune.body.appendChild(styleEl);
+  dPrune.body.appendChild(templateEl);
+  dPrune.body.appendChild(noscriptEl);
+  dPrune.body.appendChild(hiddenDiv);
+  dPrune.body.appendChild(closedDetails);
+  dPrune.body.appendChild(trailingTable);
+
+  const rPrune = PreviewStabilizer.stabilizeDocument(dPrune.doc, { windowObj: dPrune.doc.defaultView });
+  assert.strictEqual(rPrune.truncated, false);
+  assert.ok(rPrune.scannedCount < 25, `枝刈りにより走査数が最小に抑えられること (実測 ${rPrune.scannedCount})`);
+  assert.strictEqual(trailingTable.parentNode.getAttribute('data-hv-table-wrapper'), '1');
+});
+
+testCase('ADV-PRV-003', '破損 HTML・最小モック・ID 衝突・XSS ペイロード投入時もスクリプト生成や破壊が起きないこと', () => {
+  // 1) ルート欠落ドキュメント
+  const noRoot = createAdversarialMiniDom({ withoutRoot: true });
+  const rNoRoot = PreviewStabilizer.stabilizeDocument(noRoot.doc);
+  assert.strictEqual(rNoRoot.applied, false);
+  assert.strictEqual(rNoRoot.skippedReason, 'NO_ROOT');
+
+  // 2) ID 衝突 + 疑似ブレイクアウト文字列属性入り HTML
+  const xssDom = createAdversarialMiniDom({ withoutHead: true });
+  const trapDiv = xssDom.makeEl('DIV');
+  trapDiv.id = PreviewStabilizer.STYLE_ELEMENT_ID;
+  trapDiv.setAttribute('data-evil', '</style><script>window.__xss=true</script>');
+  trapDiv.textContent = 'existing-node';
+  xssDom.body.appendChild(trapDiv);
+
+  const rep = PreviewStabilizer.stabilizeDocument(xssDom.doc, { windowObj: xssDom.doc.defaultView });
+  assert.strictEqual(rep.applied, true);
+  assert.strictEqual(trapDiv.textContent, 'existing-node', '既存同名 ID 要素が破壊されないこと');
+  const injectedStyle = xssDom.doc.querySelector('style[data-hv-stabilizer="1"]');
+  assert.ok(injectedStyle);
+  assert.strictEqual(injectedStyle.textContent.includes('<script'), false);
+  assert.strictEqual(xssDom.getSpies().innerHtmlAssignments, 0);
+  assert.strictEqual(xssDom.getSpies().scriptTagCreations, 0);
+
+  // 3) 最小モック（addEventListener / classList.contains 非実装）でも DomUiAdapter がクラッシュしないこと
+  const minimalMockFrame = { srcdoc: '' };
+  const minimalMockPane = { classList: { add: () => {}, remove: () => {} } }; // contains 欠落
+  const minimalDoc = {
+    getElementById: (id) => {
+      if (id === 'previewFrame') return minimalMockFrame;
+      if (id === 'previewPane' || id === 'listPane') return minimalMockPane;
+      return {
+        innerHTML: '',
+        textContent: '',
+        value: '',
+        disabled: false,
+        classList: { add: () => {}, remove: () => {}, contains: () => false }
+      };
+    },
+    querySelectorAll: () => []
+  };
+  const prevWin = global.window;
+  global.window = { innerWidth: 375 };
+  try {
+    const ui = createDomUiAdapter(minimalDoc);
+    assert.doesNotThrow(() => ui.setPreviewContent('<div>test</div>'));
+    assert.strictEqual(minimalMockFrame.srcdoc, '<div>test</div>');
+    assert.doesNotThrow(() => ui.switchMobileView('preview'));
+    assert.doesNotThrow(() => ui.resetPreview());
+    assert.strictEqual(minimalMockFrame.srcdoc, '');
+  } finally {
+    global.window = prevWin;
+  }
+});
+
+testCase('ADV-PRV-004', '自己ミューテーション非ループ (isApplying+takeRecords) と高速連続切替時の旧 generationId 破棄検証', () => {
+  const dom = createAdversarialMiniDom();
+  const table = dom.makeEl('TABLE');
+  table.scrollWidth = 620;
+  table.setRect({ width: 620, height: 50, left: 0, right: 620, top: 0, bottom: 50 });
+  dom.body.appendChild(table);
+
+  let loadFn = null;
+  let moInstance = null;
+  let takeRecordsCalled = 0;
+  const queuedTimers = [];
+  const queuedRafs = [];
+  let timerSeq = 1;
+  let rafSeq = 1;
+
+  // setAttribute 発生時に records へ蓄積する忠実な MutationObserver モック
+  class SpyMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.records = [];
+      moInstance = this;
+    }
+    observe() {}
+    disconnect() { this.records = []; }
+    takeRecords() {
+      takeRecordsCalled++;
+      const out = this.records.slice();
+      this.records.length = 0;
+      return out;
+    }
+  }
+
+  const origSetAttr = table.setAttribute.bind(table);
+  table.setAttribute = (k, v) => {
+    origSetAttr(k, v);
+    if (moInstance) moInstance.records.push({ type: 'attributes', attributeName: k, target: table });
+  };
+
+  const mockFrame = {
+    srcdoc: '<html><body>A</body></html>',
+    contentDocument: dom.doc,
+    contentWindow: dom.doc.defaultView,
+    addEventListener(t, fn) { if (t === 'load') loadFn = fn; },
+    removeEventListener(t, fn) { if (t === 'load' && loadFn === fn) loadFn = null; }
+  };
+
+  const handle = PreviewStabilizer.attachPreviewFrame(mockFrame, {
+    MutationObserver: SpyMO,
+    setTimeout: (fn, ms) => {
+      const id = timerSeq++;
+      queuedTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout: (id) => {
+      const t = queuedTimers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    requestAnimationFrame: (fn) => {
+      const id = rafSeq++;
+      queuedRafs.push({ id, fn, cancelled: false });
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      const r = queuedRafs.find((x) => x.id === id);
+      if (r) r.cancelled = true;
+    }
+  });
+
+  // 初回 load 実行 -> takeRecords により自己ミューテーションキューが排出され、後続再トリガが 0 回であること
+  loadFn();
+  assert.ok(takeRecordsCalled >= 1, '安定化完了時に takeRecords() が呼ばれること');
+  const remainingRecords = moInstance.records.slice();
+  moInstance.cb(remainingRecords);
+  assert.strictEqual(queuedRafs.length, 0, '自己ミューテーションで rAF 再トリガされないこと');
+  assert.strictEqual(queuedTimers.length, 0, '自己ミューテーションでタイマー再トリガされないこと');
+
+  // 旧 generationId 破棄テスト: style 変更で旧世代のタイマーを予約した直後に reset() + 再 load
+  moInstance.cb([{ type: 'attributes', attributeName: 'style' }]);
+  assert.strictEqual(queuedTimers.length, 1);
+  const staleTimerFn = queuedTimers[0].fn;
+
+  // 高速切替を模擬し別ドキュメントへ遷移
+  const domNew = createAdversarialMiniDom();
+  const pNew = domNew.makeEl('P');
+  domNew.body.appendChild(pNew);
+  handle.reset();
+  mockFrame.contentDocument = domNew.doc;
+  mockFrame.contentWindow = domNew.doc.defaultView;
+  mockFrame.srcdoc = '<html><body>E</body></html>';
+  loadFn();
+
+  // 仮にクリア漏れ経路から古い世代コールバックが強制呼び出しされても一切適用されないこと
+  let newDocGetCsCount = 0;
+  const origGetCs = domNew.doc.getComputedStyle;
+  domNew.doc.getComputedStyle = (el) => { newDocGetCsCount++; return origGetCs(el); };
+  staleTimerFn();
+  assert.strictEqual(queuedRafs.filter((r) => !r.cancelled).length, 0, '旧 generationId タイマーは即破棄されること');
+  assert.strictEqual(newDocGetCsCount, 0, '旧世代から新ドキュメントへの誤適用がないこと');
+  handle.destroy();
+});
+
+testCase('ADV-PRV-005', 'NOOP_STUB / IDLE / DESTROYED 状態での refresh() 安全 no-op 検証', () => {
+  const stubNull = PreviewStabilizer.attachPreviewFrame(null);
+  assert.strictEqual(stubNull.isAttached, false);
+  assert.strictEqual(stubNull.refresh(), null);
+  assert.strictEqual(stubNull.getStats(), null);
+  assert.doesNotThrow(() => { stubNull.reset(); stubNull.destroy(); });
+
+  const stubMinimal = PreviewStabilizer.attachPreviewFrame({ srcdoc: '' });
+  assert.strictEqual(stubMinimal.isAttached, false);
+  assert.strictEqual(stubMinimal.refresh(), null);
+
+  let getAccessCount = 0;
+  const idleFrame = {
+    srcdoc: '',
+    get contentDocument() { getAccessCount++; return null; },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const hIdle = PreviewStabilizer.attachPreviewFrame(idleFrame);
+  assert.strictEqual(hIdle.refresh(), null);
+  assert.strictEqual(getAccessCount, 0, 'IDLE 状態の refresh() は contentDocument すら参照しないこと');
+  hIdle.destroy();
+  assert.strictEqual(hIdle.refresh(), null);
+  assert.strictEqual(getAccessCount, 0, 'DESTROYED 状態の refresh() も完全 no-op であること');
 });
 
 // ====================================================
