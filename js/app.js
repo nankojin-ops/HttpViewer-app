@@ -31,6 +31,10 @@
     ? require('./picker.js')
     : ((root.HttpViewer && root.HttpViewer.PickerService) || {});
 
+  var PreviewStabilizerMod = (typeof module !== 'undefined' && module.exports)
+    ? require('./preview-stabilizer.js')
+    : ((root.HttpViewer && root.HttpViewer.PreviewStabilizer) || null);
+
   var SELF_HEAL_ERROR_CODES = {
     NOT_FOUND: true,
     FORBIDDEN: true,
@@ -166,6 +170,9 @@
     var toastMessage = doc.getElementById('toastMessage');
     var toastTimer = null;
     var currentMobileView = 'list';
+    var previewStabilizer = (previewFrame && PreviewStabilizerMod && typeof PreviewStabilizerMod.attachPreviewFrame === 'function')
+      ? PreviewStabilizerMod.attachPreviewFrame(previewFrame)
+      : null;
 
     function showToast(title, message, variant) {
       if (!toastEl) return;
@@ -203,21 +210,44 @@
     }
 
     function switchMobileView(view) {
+      var wasPreviewHidden = Boolean(
+        previewPane &&
+        previewPane.classList &&
+        typeof previewPane.classList.contains === 'function' &&
+        previewPane.classList.contains('hidden')
+      );
+
       currentMobileView = view;
       if (typeof window !== 'undefined' && window.innerWidth < 768) {
         if (view === 'preview') {
-          listPane.classList.add('hidden');
-          previewPane.classList.remove('hidden');
-          previewPane.classList.add('flex', 'w-full');
+          if (listPane && listPane.classList) listPane.classList.add('hidden');
+          if (previewPane && previewPane.classList) {
+            previewPane.classList.remove('hidden');
+            previewPane.classList.add('flex', 'w-full');
+          }
         } else {
-          previewPane.classList.add('hidden');
-          previewPane.classList.remove('flex', 'w-full');
-          listPane.classList.remove('hidden');
+          if (previewPane && previewPane.classList) {
+            previewPane.classList.add('hidden');
+            previewPane.classList.remove('flex', 'w-full');
+          }
+          if (listPane && listPane.classList) listPane.classList.remove('hidden');
         }
       } else {
-        listPane.classList.remove('hidden');
-        previewPane.classList.remove('hidden');
-        previewPane.classList.add('flex');
+        if (listPane && listPane.classList) listPane.classList.remove('hidden');
+        if (previewPane && previewPane.classList) {
+          previewPane.classList.remove('hidden', 'w-full');
+          previewPane.classList.add('flex');
+        }
+      }
+
+      var isPreviewVisibleNow = Boolean(
+        previewPane &&
+        previewPane.classList &&
+        typeof previewPane.classList.contains === 'function' &&
+        !previewPane.classList.contains('hidden')
+      );
+      if (previewStabilizer && wasPreviewHidden && isPreviewVisibleNow) {
+        previewStabilizer.refresh();
       }
     }
 
@@ -325,12 +355,18 @@
     }
 
     function setPreviewContent(htmlContent) {
+      if (previewStabilizer) {
+        previewStabilizer.reset();
+      }
       if (previewFrame) {
         previewFrame.srcdoc = htmlContent || '';
       }
     }
 
     function resetPreview() {
+      if (previewStabilizer) {
+        previewStabilizer.reset();
+      }
       if (previewFrame) previewFrame.srcdoc = '';
       if (currentFileName) currentFileName.textContent = 'ファイルが選択されていません';
       if (previewActions) previewActions.classList.add('hidden');
@@ -1845,17 +1881,7 @@
 
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', function () {
-        if (window.innerWidth >= 768) {
-          var listPane = document.getElementById('listPane');
-          var previewPane = document.getElementById('previewPane');
-          if (listPane) listPane.classList.remove('hidden');
-          if (previewPane) {
-            previewPane.classList.remove('hidden');
-            previewPane.classList.add('flex');
-          }
-        } else {
-          ui.switchMobileView(ui.getCurrentMobileView());
-        }
+        ui.switchMobileView(ui.getCurrentMobileView());
       });
     }
 

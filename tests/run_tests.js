@@ -169,6 +169,7 @@ describe('1. 構文・静的資産・DOM整合性・GAS廃止チェック', () =
     'js/auth.js',
     'js/drive-api.js',
     'js/picker.js',
+    'js/preview-stabilizer.js',
     'js/app.js'
   ];
 
@@ -228,6 +229,7 @@ describe('1. 構文・静的資産・DOM整合性・GAS廃止チェック', () =
       'src="js/auth.js"',
       'src="js/drive-api.js"',
       'src="js/picker.js"',
+      'src="js/preview-stabilizer.js"',
       'src="js/app.js"'
     ];
     let lastPos = -1;
@@ -477,6 +479,35 @@ describe('1. 構文・静的資産・DOM整合性・GAS廃止チェック', () =
       assert.ok(classes.includes('md:text-xs'), `#${id} が md:text-xs を持つこと`);
       assert.strictEqual(classes.includes('text-xs'), false, `#${id} が素の text-xs を持たないこと`);
     });
+  });
+
+  it('プレビュー外枠安定化: .preview-frame-stabilized CSS 定義と #previewFrame クラス非競合が正しいこと', () => {
+    const rawHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
+    const html = rawHtml.replace(/<!--[\s\S]*?-->/g, '');
+    const styleMatch = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/i);
+    assert.ok(styleMatch, '<style> ブロックが存在すること');
+    const styleBody = styleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const ruleMatch = styleBody.match(/\.preview-frame-stabilized\s*\{([\s\S]*?)\}/);
+    assert.ok(ruleMatch, '.preview-frame-stabilized ルールが定義されていること');
+    const decls = ruleMatch[1];
+    assert.ok(/\bdisplay\s*:\s*block\b/i.test(decls), 'display: block を持つこと');
+    assert.ok(/\bwidth\s*:\s*1px\b/i.test(decls), 'width: 1px を持つこと');
+    assert.ok(/\bmin-width\s*:\s*100%(?=[;\s\}]|$)/i.test(decls), 'min-width: 100% を持つこと');
+    assert.ok(/\bmax-width\s*:\s*100%(?=[;\s\}]|$)/i.test(decls), 'max-width: 100% を持つこと');
+    assert.ok(/\bheight\s*:\s*100%(?=[;\s\}]|$)/i.test(decls), 'height: 100% を持つこと');
+    assert.ok(/\bborder\s*:\s*0\b/i.test(decls), 'border: 0 を持つこと');
+
+    const iframeMatch = html.match(/<iframe\b[^>]*\bid=["']previewFrame["'][^>]*>/i);
+    assert.ok(iframeMatch, '#previewFrame が存在すること');
+    const classMatch = iframeMatch[0].match(/\bclass=["']([^"']+)["']/i);
+    assert.ok(classMatch, '#previewFrame に class 属性が存在すること');
+    const classes = classMatch[1].trim().split(/\s+/).filter(Boolean);
+    assert.ok(classes.includes('preview-frame-stabilized'), 'preview-frame-stabilized クラスを持つこと');
+    assert.ok(classes.includes('border-0'), 'border-0 クラスを維持すること');
+    assert.strictEqual(classes.includes('w-full'), false, 'Tailwind 競合回避のため w-full を含まないこと');
+    assert.strictEqual(classes.includes('h-full'), false, 'Tailwind 競合回避のため h-full を含まないこと');
+    assert.ok(/\bsandbox=["']allow-scripts allow-forms allow-same-origin["']/.test(iframeMatch[0]), 'sandbox 属性が不変であること');
   });
 });
 
@@ -2144,6 +2175,1503 @@ describe('8. AppStateController 結合テスト (js/app.js)', () => {
     assert.ok(searchCrumbHtml.includes('truncate flex-shrink-0'), '検索語 span に flex-shrink-0 が付与されていること');
     assert.strictEqual(mockDoc.getElementById('selectCurrentFolderBtn').disabled, true);
     assert.strictEqual(mockDoc.getElementById('selectCurrentFolderBtn').classList.contains('opacity-50'), true);
+  });
+});
+
+// ====================================================
+// 9. PreviewStabilizer 単体・DomUiAdapter 結合テスト
+// ====================================================
+describe('9. PreviewStabilizer 単体・DomUiAdapter 結合テスト (js/preview-stabilizer.js / js/app.js)', () => {
+  const PreviewStabilizer = require(path.join(ROOT_DIR, 'js/preview-stabilizer.js'));
+  const { createDomUiAdapter } = require(path.join(ROOT_DIR, 'js/app.js'));
+
+  /**
+   * Node.js 単体・結合テスト用の忠実なインメモリ DOM モックを構築する
+   */
+  function createTestDom(options = {}) {
+    const styleMap = new Map();
+    const listenersMap = new Map();
+    const spies = {
+      innerHtmlWrites: 0,
+      scriptCreations: 0
+    };
+
+    function makeNodeBase(nodeType) {
+      return {
+        nodeType,
+        parentNode: null,
+        childNodes: []
+      };
+    }
+
+    function createTextNode(text) {
+      const tn = makeNodeBase(3);
+      tn.nodeValue = String(text);
+      return tn;
+    }
+
+    function matchSingleSelector(el, sel) {
+      const m = sel.trim().match(/^([a-z0-9*]+)?(?:\[([a-z0-9_-]+)(?:=["']([^"']*)["'])?\])?$/i);
+      if (!m) return false;
+      const reqTag = m[1] ? m[1].toUpperCase() : null;
+      const reqAttr = m[2] || null;
+      const reqVal = m[3];
+      if (reqTag && reqTag !== '*' && el.tagName !== reqTag) return false;
+      if (reqAttr) {
+        if (!el.hasAttribute(reqAttr)) return false;
+        if (reqVal !== undefined && el.getAttribute(reqAttr) !== reqVal) return false;
+      }
+      return true;
+    }
+
+    function createElement(tagName) {
+      const upperTag = String(tagName).toUpperCase();
+      if (upperTag === 'SCRIPT') {
+        spies.scriptCreations++;
+      }
+      const attrs = new Map();
+      const styleObj = {};
+      let textContentVal = '';
+      let rectVal = { width: 320, height: 40, left: 0, right: 320, top: 0, bottom: 40 };
+
+      const el = {
+        nodeType: 1,
+        tagName: upperTag,
+        parentNode: null,
+        childNodes: [],
+        get children() {
+          return this.childNodes.filter((c) => c.nodeType === 1);
+        },
+        get firstChild() {
+          return this.childNodes[0] || null;
+        },
+        style: styleObj,
+        clientWidth: 320,
+        scrollWidth: 320,
+        scrollLeft: 0,
+        open: upperTag === 'DETAILS' ? false : undefined,
+        offsetParent: (upperTag === 'BODY' || upperTag === 'HTML') ? null : {},
+        get id() {
+          return attrs.get('id') || '';
+        },
+        set id(v) {
+          if (v === '' || v === null || v === undefined) attrs.delete('id');
+          else attrs.set('id', String(v));
+        },
+        get hidden() {
+          return attrs.has('hidden');
+        },
+        set hidden(v) {
+          if (v) attrs.set('hidden', '');
+          else attrs.delete('hidden');
+        },
+        get textContent() {
+          return textContentVal;
+        },
+        set textContent(v) {
+          textContentVal = String(v);
+        },
+        get innerHTML() {
+          return '';
+        },
+        set innerHTML(_v) {
+          spies.innerHtmlWrites++;
+        },
+        set outerHTML(_v) {
+          spies.innerHtmlWrites++;
+        },
+        insertAdjacentHTML() {
+          spies.innerHtmlWrites++;
+        },
+        getAttribute(name) {
+          return attrs.has(name) ? attrs.get(name) : null;
+        },
+        setAttribute(name, val) {
+          attrs.set(name, String(val));
+        },
+        removeAttribute(name) {
+          attrs.delete(name);
+        },
+        hasAttribute(name) {
+          return attrs.has(name);
+        },
+        appendChild(child) {
+          if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+            child.parentNode.removeChild(child);
+          }
+          child.parentNode = this;
+          this.childNodes.push(child);
+          return child;
+        },
+        insertBefore(newNode, refNode) {
+          if (!refNode) return this.appendChild(newNode);
+          if (newNode.parentNode && typeof newNode.parentNode.removeChild === 'function') {
+            newNode.parentNode.removeChild(newNode);
+          }
+          const idx = this.childNodes.indexOf(refNode);
+          if (idx === -1) return this.appendChild(newNode);
+          newNode.parentNode = this;
+          this.childNodes.splice(idx, 0, newNode);
+          return newNode;
+        },
+        removeChild(child) {
+          const idx = this.childNodes.indexOf(child);
+          if (idx >= 0) {
+            this.childNodes.splice(idx, 1);
+            child.parentNode = null;
+          }
+          return child;
+        },
+        getBoundingClientRect() {
+          return typeof rectVal === 'function' ? rectVal() : Object.assign({}, rectVal);
+        },
+        setRect(r) {
+          rectVal = r;
+        },
+        setComputedStyle(cs) {
+          styleMap.set(el, Object.assign({
+            display: upperTag === 'TABLE' ? 'table' : (upperTag === 'SPAN' || upperTag === 'A' || upperTag === 'CODE' ? 'inline' : 'block'),
+            position: 'static',
+            overflowX: 'visible',
+            minWidth: 'auto',
+            whiteSpace: 'normal',
+            flexShrink: '1',
+            flexGrow: '0',
+            flexBasis: 'auto',
+            paddingLeft: '0px',
+            paddingRight: '0px',
+            marginLeft: '0px',
+            marginRight: '0px'
+          }, cs));
+        },
+        addEventListener(type, fn, capture) {
+          const key = `${type}:${Boolean(capture)}`;
+          if (!listenersMap.has(el)) listenersMap.set(el, new Map());
+          const m = listenersMap.get(el);
+          if (!m.has(key)) m.set(key, []);
+          m.get(key).push(fn);
+        },
+        removeEventListener(type, fn, capture) {
+          const key = `${type}:${Boolean(capture)}`;
+          const m = listenersMap.get(el);
+          if (!m || !m.has(key)) return;
+          m.set(key, m.get(key).filter((f) => f !== fn));
+        }
+      };
+
+      el.setComputedStyle({});
+      return el;
+    }
+
+    const documentElement = createElement('HTML');
+    const head = options.withoutHead ? null : createElement('HEAD');
+    const body = options.withoutBody ? null : createElement('BODY');
+    if (head) documentElement.appendChild(head);
+    if (body) documentElement.appendChild(body);
+    documentElement.clientWidth = options.viewportWidth || 375;
+    documentElement.setRect({ width: options.viewportWidth || 375, height: 800, left: 0, right: options.viewportWidth || 375, top: 0, bottom: 800 });
+    if (body) {
+      body.clientWidth = options.viewportWidth || 375;
+      body.setRect({ width: options.viewportWidth || 375, height: 800, left: 0, right: options.viewportWidth || 375, top: 0, bottom: 800 });
+    }
+
+    const docListeners = new Map();
+    const winListeners = new Map();
+
+    const doc = {
+      documentElement: options.withoutRoot ? null : documentElement,
+      head,
+      body: options.withoutRoot ? null : body,
+      createElement,
+      createTextNode,
+      spies,
+      getComputedStyle(el) {
+        return styleMap.get(el) || {};
+      },
+      querySelectorAll(selector) {
+        const matched = [];
+        const root = doc.documentElement || doc.body;
+        if (!root) return matched;
+        (function walk(node) {
+          if (!node || node.nodeType !== 1) return;
+          if (matchSingleSelector(node, selector)) matched.push(node);
+          for (const c of node.children) walk(c);
+        })(root);
+        return matched;
+      },
+      querySelector(selector) {
+        return doc.querySelectorAll(selector)[0] || null;
+      },
+      getElementById(id) {
+        const root = doc.documentElement || doc.body;
+        if (!root) return null;
+        let found = null;
+        (function walk(node) {
+          if (!node || node.nodeType !== 1 || found) return;
+          if (node.id === id) { found = node; return; }
+          for (const c of node.children) walk(c);
+        })(root);
+        return found;
+      },
+      addEventListener(type, fn, capture) {
+        const key = `${type}:${Boolean(capture)}`;
+        if (!docListeners.has(key)) docListeners.set(key, []);
+        docListeners.get(key).push(fn);
+      },
+      removeEventListener(type, fn, capture) {
+        const key = `${type}:${Boolean(capture)}`;
+        if (!docListeners.has(key)) return;
+        docListeners.set(key, docListeners.get(key).filter((f) => f !== fn));
+      },
+      dispatch(type, evt, capture) {
+        const key = `${type}:${Boolean(capture)}`;
+        const fns = (docListeners.get(key) || []).slice();
+        fns.forEach((fn) => fn(evt || { type }));
+      },
+      getListenerCount(type, capture) {
+        const key = `${type}:${Boolean(capture)}`;
+        return (docListeners.get(key) || []).length;
+      }
+    };
+
+    const win = {
+      innerWidth: options.viewportWidth || 375,
+      getComputedStyle: doc.getComputedStyle,
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!winListeners.has(type)) return;
+        winListeners.set(type, winListeners.get(type).filter((f) => f !== fn));
+      },
+      dispatch(type) {
+        const fns = (winListeners.get(type) || []).slice();
+        fns.forEach((fn) => fn({ type }));
+      },
+      getListenerCount(type) {
+        return (winListeners.get(type) || []).length;
+      }
+    };
+
+    doc.defaultView = win;
+    return { doc, win, documentElement, head, body, createElement, createTextNode, spies };
+  }
+
+  it('公開定数・ensureBaseStyles の末尾挿入/冪等性/ID衝突回避/innerHTML・script不使用が保証されること', () => {
+    assert.strictEqual(PreviewStabilizer.STYLE_ELEMENT_ID, 'http-viewer-preview-stabilizer');
+    assert.strictEqual(PreviewStabilizer.STYLE_MARKER_ATTR, 'data-hv-stabilizer');
+    assert.strictEqual(PreviewStabilizer.MAX_SCAN_ELEMENTS, 5000);
+    assert.strictEqual(PreviewStabilizer.RESIZE_DEBOUNCE_MS, 100);
+
+    // 1) head あり
+    const env1 = createTestDom();
+    const s1 = PreviewStabilizer.ensureBaseStyles(env1.doc);
+    const s1Again = PreviewStabilizer.ensureBaseStyles(env1.doc);
+    assert.strictEqual(s1, s1Again);
+    assert.strictEqual(s1.parentNode, env1.head);
+    assert.strictEqual(env1.head.children[env1.head.children.length - 1], s1);
+    assert.strictEqual(s1.id, PreviewStabilizer.STYLE_ELEMENT_ID);
+    assert.strictEqual(s1.getAttribute(PreviewStabilizer.STYLE_MARKER_ATTR), '1');
+    assert.ok(s1.textContent.includes(':where(html)'));
+    assert.ok(s1.textContent.includes('-webkit-text-size-adjust: 100%'));
+    assert.ok(s1.textContent.includes('text-size-adjust: 100%'));
+    assert.ok(s1.textContent.includes(':where([data-hv-scroll-table="1"]:not([hidden]))'));
+    assert.ok(s1.textContent.includes('[data-hv-table-wrapper="1"]'));
+    assert.strictEqual(s1.textContent.includes(':not(#'), false, '詳細度を肥大化させる ID セレクタを含まないこと');
+    assert.strictEqual(env1.spies.innerHtmlWrites, 0);
+    assert.strictEqual(env1.spies.scriptCreations, 0);
+
+    // 2) head なし -> documentElement 末尾
+    const env2 = createTestDom({ withoutHead: true });
+    const s2 = PreviewStabilizer.ensureBaseStyles(env2.doc);
+    assert.strictEqual(s2.parentNode, env2.documentElement);
+    assert.strictEqual(env2.documentElement.children[env2.documentElement.children.length - 1], s2);
+
+    // 3) head なし & documentElement が body のみ（documentElement === body モック）
+    const env3 = createTestDom({ withoutHead: true });
+    env3.doc.documentElement = null;
+    const s3 = PreviewStabilizer.ensureBaseStyles(env3.doc);
+    assert.strictEqual(s3.parentNode, env3.body);
+
+    // 4) 同 ID の既存 div 要素がある場合でも上書きせず、id 衝突回避しつつ data-hv-stabilizer 属性で冪等管理すること
+    const env4 = createTestDom();
+    const conflictDiv = env4.createElement('DIV');
+    conflictDiv.id = PreviewStabilizer.STYLE_ELEMENT_ID;
+    conflictDiv.textContent = '既存コンテンツ';
+    env4.body.appendChild(conflictDiv);
+
+    const s4 = PreviewStabilizer.ensureBaseStyles(env4.doc);
+    const s4Again = PreviewStabilizer.ensureBaseStyles(env4.doc);
+    assert.strictEqual(s4, s4Again);
+    assert.strictEqual(s4.id, '', '衝突時は id を付与しないこと');
+    assert.strictEqual(conflictDiv.textContent, '既存コンテンツ');
+    assert.strictEqual(env4.doc.querySelectorAll('style[data-hv-stabilizer="1"]').length, 1);
+  });
+
+  it('Phase 1: 安全 min-width: 0 の対象限定・6除外条件・UNRESOLVED-001 自己0px誤除外防止が動作すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+    const flexContainer = env.createElement('DIV');
+    flexContainer.setComputedStyle({ display: 'flex' });
+    flexContainer.clientWidth = 375;
+    flexContainer.setRect({ width: 375, height: 600, left: 0, right: 375, top: 0, bottom: 600 });
+    env.body.appendChild(flexContainer);
+
+    // 適用対象 (a)+(b): 可変 main + details
+    const mainEl = env.createElement('MAIN');
+    mainEl.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: 'auto' });
+    const fold = env.createElement('DETAILS');
+    mainEl.appendChild(fold);
+    flexContainer.appendChild(mainEl);
+
+    // 適用対象 (c): 実測超過かつ block 構造（明示 min-width なし、flexGrow: 0、子要素2つ）
+    const overflowBlock = env.createElement('DIV');
+    overflowBlock.setComputedStyle({ display: 'block', flexGrow: '0', minWidth: 'auto' });
+    overflowBlock.scrollWidth = 520;
+    overflowBlock.setRect({ width: 520, height: 40, left: 0, right: 520, top: 0, bottom: 40 });
+    overflowBlock.appendChild(env.createElement('SPAN'));
+    overflowBlock.appendChild(env.createElement('SPAN'));
+    flexContainer.appendChild(overflowBlock);
+
+    // 除外1: flex-shrink: 0
+    const fixedSide = env.createElement('DIV');
+    fixedSide.setComputedStyle({ display: 'block', flexShrink: '0', flexGrow: '0' });
+    fixedSide.appendChild(env.createElement('P'));
+    flexContainer.appendChild(fixedSide);
+
+    // 除外2: 明示 min-width
+    const explicitMw = env.createElement('DIV');
+    explicitMw.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: '160px' });
+    explicitMw.appendChild(env.createElement('P'));
+    flexContainer.appendChild(explicitMw);
+
+    // 除外3: white-space: nowrap
+    const nowrapEl = env.createElement('DIV');
+    nowrapEl.setComputedStyle({ display: 'block', flexGrow: '1', whiteSpace: 'nowrap' });
+    nowrapEl.appendChild(env.createElement('SPAN'));
+    nowrapEl.appendChild(env.createElement('SPAN'));
+    flexContainer.appendChild(nowrapEl);
+
+    // 除外4: 単一テキストのみの小型ラベル div (hasBlockStructure === false)
+    const labelDiv = env.createElement('DIV');
+    labelDiv.setComputedStyle({ display: 'block', flexGrow: '1' });
+    labelDiv.appendChild(env.createTextNode('Status'));
+    flexContainer.appendChild(labelDiv);
+
+    // 除外5: button / input / svg / img / 単一テキスト a
+    const btn = env.createElement('BUTTON');
+    btn.setComputedStyle({ display: 'inline-block', flexGrow: '1' });
+    const linkLeaf = env.createElement('A');
+    linkLeaf.setAttribute('href', 'https://example.com');
+    linkLeaf.setComputedStyle({ display: 'inline-block', flexGrow: '1' });
+    flexContainer.appendChild(btn);
+    flexContainer.appendChild(linkLeaf);
+
+    // 除外6: position: fixed
+    const fixedPos = env.createElement('DIV');
+    fixedPos.setComputedStyle({ display: 'block', position: 'fixed', flexGrow: '1' });
+    fixedPos.appendChild(env.createElement('P'));
+    flexContainer.appendChild(fixedPos);
+
+    // 除外7: 横スクロールカルーセル & overflow-x: hidden スライダー配下
+    const carousel = env.createElement('DIV');
+    carousel.setComputedStyle({ display: 'flex', overflowX: 'auto' });
+    const card = env.createElement('DIV');
+    card.setComputedStyle({ display: 'block', flexGrow: '1' });
+    card.appendChild(env.createElement('P'));
+    carousel.appendChild(card);
+    env.body.appendChild(carousel);
+
+    const slider = env.createElement('DIV');
+    slider.setComputedStyle({ display: 'flex', overflowX: 'hidden' });
+    const slide = env.createElement('DIV');
+    slide.setComputedStyle({ display: 'block', flexGrow: '1' });
+    slide.appendChild(env.createElement('P'));
+    slider.appendChild(slide);
+    env.body.appendChild(slider);
+
+    const rep1 = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep1.applied, true);
+    assert.strictEqual(mainEl.getAttribute('data-hv-minwidth-zero'), '1');
+    assert.strictEqual(overflowBlock.getAttribute('data-hv-minwidth-zero'), '1');
+    assert.strictEqual(fixedSide.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(explicitMw.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(nowrapEl.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(labelDiv.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(btn.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(linkLeaf.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(fixedPos.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(card.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(slide.getAttribute('data-hv-minwidth-zero'), null);
+
+    // UNRESOLVED-001 検証: 注入 CSS により minWidth が '0px' と計算される再走査時でも自己除外されず維持されること
+    mainEl.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: '0px' });
+    overflowBlock.setComputedStyle({ display: 'block', flexGrow: '0', minWidth: '0px' });
+    overflowBlock.setRect({ width: 375, height: 40, left: 0, right: 375, top: 0, bottom: 40 }); // 圧縮で見た目の幅は収まったが scrollWidth は 520 のまま
+    const rep2 = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep2.applied, true);
+    assert.strictEqual(mainEl.getAttribute('data-hv-minwidth-zero'), '1', '再走査時も 0px で自己除外されないこと');
+    assert.strictEqual(overflowBlock.getAttribute('data-hv-minwidth-zero'), '1', '(c) は scrollWidth 超過継続中なら維持されること');
+
+    // 後からインライン style.minWidth が指定された場合は解除され、(c) の scrollWidth が収まったら解除されること
+    mainEl.style.minWidth = '200px';
+    overflowBlock.scrollWidth = 300;
+    const rep3 = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep3.applied, true);
+    assert.strictEqual(mainEl.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(overflowBlock.getAttribute('data-hv-minwidth-zero'), null);
+  });
+
+  it('Phase 2a / 2b 二段階救済・非表示表非強制・ネスト抑止・scrollLeft 維持・長文折返し・有効親基準が正しく機能すること', () => {
+    const env = createTestDom({ viewportWidth: 360 });
+    const panel = env.createElement('DIV');
+    panel.clientWidth = 340;
+    panel.setRect({ width: 360, height: 800, left: 0, right: 360, top: 0, bottom: 800 });
+    panel.setComputedStyle({ display: 'block', paddingLeft: '10px', paddingRight: '10px' });
+    env.body.appendChild(panel);
+
+    // 1) inline / contents / clientWidth===0 を挟んだ裸超過 table -> Phase 2a で収まる場合はラッパー不使用
+    const zeroDiv = env.createElement('DIV');
+    zeroDiv.clientWidth = 0;
+    const inlineSpan = env.createElement('SPAN');
+    inlineSpan.setComputedStyle({ display: 'inline' });
+    const bareTable = env.createElement('TABLE');
+    bareTable.clientWidth = 340;
+    bareTable.scrollWidth = 600;
+    bareTable.setRect(() => (
+      bareTable.hasAttribute('data-hv-scroll-table')
+        ? { width: 340, height: 100, left: 10, right: 350, top: 0, bottom: 100 }
+        : { width: 600, height: 100, left: 10, right: 610, top: 0, bottom: 100 }
+    ));
+    // ネストした内側 table
+    const nestedTable = env.createElement('TABLE');
+    nestedTable.scrollWidth = 500;
+    nestedTable.setRect({ width: 500, height: 40, left: 10, right: 510, top: 0, bottom: 40 });
+    bareTable.appendChild(nestedTable);
+
+    inlineSpan.appendChild(bareTable);
+    zeroDiv.appendChild(inlineSpan);
+    panel.appendChild(zeroDiv);
+
+    // 2) 詳細度負けして Phase 2a 後も幅超過が残る table -> Phase 2b 暫定ラップ発動
+    const strongTable = env.createElement('TABLE');
+    strongTable.scrollWidth = 520;
+    strongTable.setRect({ width: 520, height: 100, left: 10, right: 530, top: 100, bottom: 200 });
+    panel.appendChild(strongTable);
+
+    // 3) 非表示表 (.hidden display:none / [hidden]) -> 一切保護・表示変更しない
+    const hiddenCssTable = env.createElement('TABLE');
+    hiddenCssTable.setComputedStyle({ display: 'none' });
+    hiddenCssTable.offsetParent = null;
+    hiddenCssTable.scrollWidth = 600;
+    hiddenCssTable.setRect({ width: 600, height: 100, left: 0, right: 600, top: 0, bottom: 100 });
+    panel.appendChild(hiddenCssTable);
+
+    const hiddenAttrTable = env.createElement('TABLE');
+    hiddenAttrTable.hidden = true;
+    hiddenAttrTable.offsetParent = null;
+    panel.appendChild(hiddenAttrTable);
+
+    // 4) 既存 .table-wrap 内表 vs article 内包広域 overflow-x: auto
+    const existingWrap = env.createElement('DIV');
+    existingWrap.setComputedStyle({ display: 'block', overflowX: 'auto' });
+    const insideWrapTable = env.createElement('TABLE');
+    insideWrapTable.scrollWidth = 600;
+    insideWrapTable.setRect({ width: 600, height: 80, left: 10, right: 610, top: 0, bottom: 80 });
+    existingWrap.appendChild(insideWrapTable);
+    panel.appendChild(existingWrap);
+
+    const wideOuterScroll = env.createElement('DIV');
+    wideOuterScroll.clientWidth = 340;
+    wideOuterScroll.setRect({ width: 340, height: 100, left: 10, right: 350, top: 0, bottom: 100 });
+    wideOuterScroll.setComputedStyle({ display: 'block', overflowX: 'auto' });
+    const art = env.createElement('ARTICLE');
+    art.clientWidth = 340;
+    art.setRect({ width: 340, height: 100, left: 10, right: 350, top: 0, bottom: 100 });
+    const bareInArt = env.createElement('TABLE');
+    bareInArt.scrollWidth = 500;
+    bareInArt.setRect(() => (
+      bareInArt.hasAttribute('data-hv-scroll-table')
+        ? { width: 340, height: 50, left: 10, right: 350, top: 0, bottom: 50 }
+        : { width: 500, height: 50, left: 10, right: 510, top: 0, bottom: 50 }
+    ));
+    art.appendChild(bareInArt);
+    wideOuterScroll.appendChild(art);
+    panel.appendChild(wideOuterScroll);
+
+    // 5) 裸 pre と長文リーフ div / pre内 code
+    const barePre = env.createElement('PRE');
+    barePre.clientWidth = 340;
+    barePre.scrollWidth = 700;
+    barePre.setRect({ width: 340, height: 40, left: 10, right: 350, top: 0, bottom: 40 });
+    const codeInPre = env.createElement('CODE');
+    codeInPre.setRect({ width: 700, height: 20, left: 10, right: 710, top: 0, bottom: 20 });
+    barePre.appendChild(codeInPre);
+    panel.appendChild(barePre);
+
+    const leafUrlDiv = env.createElement('DIV');
+    leafUrlDiv.appendChild(env.createTextNode('https://example.com/' + 'a'.repeat(100)));
+    leafUrlDiv.setRect({ width: 650, height: 20, left: 10, right: 660, top: 0, bottom: 20 });
+    panel.appendChild(leafUrlDiv);
+
+    const rep = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep.applied, true);
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), '1');
+    assert.strictEqual(nestedTable.getAttribute('data-hv-scroll-table'), null, 'ネスト内側表へ重複付与しないこと');
+    assert.strictEqual(strongTable.parentNode.getAttribute('data-hv-table-wrapper'), '1');
+    assert.strictEqual(strongTable.getAttribute('data-hv-scroll-table'), null);
+    assert.strictEqual(hiddenCssTable.getAttribute('data-hv-scroll-table'), null);
+    assert.strictEqual(hiddenAttrTable.getAttribute('data-hv-scroll-table'), null);
+    assert.strictEqual(insideWrapTable.getAttribute('data-hv-scroll-table'), null, '既存ラッパー内表は非保護維持');
+    assert.strictEqual(bareInArt.getAttribute('data-hv-scroll-table'), '1', 'majorDocShell 内包外枠配下は保護すること');
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1');
+    assert.strictEqual(codeInPre.getAttribute('data-hv-wrap-text'), null, 'pre 内 code は強制折返ししないこと');
+    assert.strictEqual(leafUrlDiv.getAttribute('data-hv-wrap-text'), '1');
+
+    // scrollLeft 維持と境界 +1 / +2 判定（左右マージン含む）
+    const wrapper = strongTable.parentNode;
+    wrapper.clientWidth = 340;
+    wrapper.scrollWidth = 520;
+    wrapper.scrollLeft = 80;
+    bareTable.scrollLeft = 65;
+
+    // 境界 +2px 超過 -> ラッパー維持・scrollLeft 保持
+    strongTable.scrollWidth = 322;
+    strongTable.setRect({ width: 322, height: 100, left: 10, right: 332, top: 0, bottom: 100 });
+    strongTable.setComputedStyle({ display: 'table', marginLeft: '10px', marginRight: '10px' }); // 322 + 20 = 342 > 340 + 1
+    wrapper.scrollWidth = 342;
+    PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(strongTable.parentNode, wrapper, '+2px 超過中はアンラップしないこと');
+    assert.strictEqual(wrapper.scrollLeft, 80, 'scrollLeft が維持されること');
+    assert.strictEqual(bareTable.scrollLeft, 65, 'bareTable の scrollLeft も維持されること');
+
+    // 境界 +1px 以内かつ両立 -> 安全アンラップ
+    strongTable.scrollWidth = 321;
+    strongTable.setRect({ width: 321, height: 100, left: 10, right: 331, top: 0, bottom: 100 }); // 321 + 20 = 341 <= 340 + 1
+    wrapper.scrollWidth = 341;
+    PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(strongTable.parentNode, panel, '+1px 境界内ではアンラップされること');
+
+    // 動的非表示化で bareTable の data-hv-scroll-table が即解除されること
+    bareTable.hidden = true;
+    bareTable.offsetParent = null;
+    PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), null);
+  });
+
+  it('attachPreviewFrame: IDLE/DESTROYED 時 refresh no-op・toggle capture・限定 MutationObserver・共有デバウンス・reset/destroy 解放が動作すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+    const table = env.createElement('TABLE');
+    table.scrollWidth = 600;
+    table.setRect({ width: 600, height: 50, left: 0, right: 600, top: 0, bottom: 50 });
+    env.body.appendChild(table);
+
+    let frameListeners = {};
+    let scheduledTimers = [];
+    let nextTimerId = 1;
+    let scheduledRafs = [];
+    let nextRafId = 1;
+    let moInstance = null;
+    let roCallback = null;
+    let roDisconnected = false;
+
+    class MockMO {
+      constructor(cb) {
+        this.cb = cb;
+        this.records = [];
+        this.disconnected = false;
+        this.observeOptions = null;
+        moInstance = this;
+      }
+      observe(_target, opts) { this.observeOptions = opts; }
+      disconnect() { this.disconnected = true; }
+      takeRecords() { const r = this.records; this.records = []; return r; }
+    }
+
+    class MockRO {
+      constructor(cb) { roCallback = cb; }
+      observe() {}
+      disconnect() { roDisconnected = true; }
+    }
+
+    const mockFrame = {
+      srcdoc: '<html><body><p>ok</p></body></html>',
+      contentDocument: env.doc,
+      contentWindow: env.win,
+      clientWidth: 375,
+      getAttribute: () => null,
+      addEventListener(type, fn) { frameListeners[type] = fn; },
+      removeEventListener(type, fn) { if (frameListeners[type] === fn) delete frameListeners[type]; }
+    };
+
+    const handle = PreviewStabilizer.attachPreviewFrame(mockFrame, {
+      MutationObserver: MockMO,
+      ResizeObserver: MockRO,
+      setTimeout: (fn, ms) => {
+        const id = nextTimerId++;
+        scheduledTimers.push({ id, fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id) => {
+        const t = scheduledTimers.find((x) => x.id === id);
+        if (t) t.cleared = true;
+      },
+      requestAnimationFrame: (fn) => {
+        const id = nextRafId++;
+        scheduledRafs.push({ id, fn, cancelled: false });
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        const r = scheduledRafs.find((x) => x.id === id);
+        if (r) r.cancelled = true;
+      }
+    });
+
+    assert.strictEqual(handle.isAttached, true);
+    // IDLE 状態の refresh() は完全 no-op
+    assert.strictEqual(handle.refresh(), null);
+    assert.strictEqual(table.getAttribute('data-hv-scroll-table'), null);
+    assert.strictEqual(handle.getStats(), null);
+
+    // load で ACTIVE_DOCUMENT 遷移
+    frameListeners.load();
+    assert.strictEqual(table.parentNode.getAttribute('data-hv-table-wrapper'), '1');
+    assert.strictEqual(env.doc.getListenerCount('toggle', true), 1, 'toggle は capture=true で登録されること');
+    assert.strictEqual(env.win.getListenerCount('resize'), 1);
+    assert.deepStrictEqual(moInstance.observeOptions, {
+      attributes: true,
+      attributeFilter: ['open', 'hidden', 'style', 'class', 'aria-expanded'],
+      subtree: true,
+      childList: false
+    });
+
+    // 同フレーム内の toggle 3連打 -> rAF 1件へ集約
+    env.doc.dispatch('toggle', { type: 'toggle' }, true);
+    env.doc.dispatch('toggle', { type: 'toggle' }, true);
+    env.doc.dispatch('toggle', { type: 'toggle' }, true);
+    assert.strictEqual(scheduledRafs.filter((r) => !r.cancelled).length, 1);
+    scheduledRafs[0].fn();
+
+    // open/aria-expanded は rAF 即時、style/class・resize・ResizeObserver は 100ms 共有デバウンスへ集約
+    scheduledRafs.length = 0;
+    moInstance.cb([{ type: 'attributes', attributeName: 'aria-expanded' }]);
+    assert.strictEqual(scheduledRafs.length, 1);
+    scheduledRafs[0].fn();
+
+    // 非監視属性および childList は無視
+    scheduledRafs.length = 0;
+    moInstance.cb([{ type: 'attributes', attributeName: 'data-custom' }, { type: 'childList' }]);
+    assert.strictEqual(scheduledRafs.length, 0);
+    assert.strictEqual(scheduledTimers.length, 0);
+
+    // style / resize / ResizeObserver 混在で単一タイマー延長集約
+    moInstance.cb([{ type: 'attributes', attributeName: 'style' }]);
+    env.win.dispatch('resize');
+    roCallback([{ contentRect: { width: 400 } }]);
+    const activeTimers = scheduledTimers.filter((t) => !t.cleared);
+    assert.strictEqual(activeTimers.length, 1, '単一の共有デバウンスタイマーのみ残ること');
+
+    // reset() で全リスナー・Observer・タイマー/rAF が解放され IDLE に戻ること
+    handle.reset();
+    assert.strictEqual(env.doc.getListenerCount('toggle', true), 0);
+    assert.strictEqual(env.win.getListenerCount('resize'), 0);
+    assert.strictEqual(moInstance.disconnected, true);
+    assert.strictEqual(scheduledTimers.every((t) => t.cleared), true);
+    assert.strictEqual(scheduledRafs.every((r) => r.cancelled), true);
+    assert.strictEqual(handle.refresh(), null);
+
+    // destroy() で frame リスナー・ResizeObserver も全解放され以降すべて no-op
+    handle.destroy();
+    assert.strictEqual(Boolean(frameListeners.load), false);
+    assert.strictEqual(roDisconnected, true);
+    assert.strictEqual(handle.refresh(), null);
+  });
+
+  it('DomUiAdapter 統合: resetPreview/setPreviewContent 連携・switchMobileView 可視化時 refresh・PC復帰時 w-full 除去が動作すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+    const table = env.createElement('TABLE');
+    table.scrollWidth = 560;
+    table.setRect({ width: 560, height: 60, left: 0, right: 560, top: 0, bottom: 60 });
+    env.body.appendChild(table);
+
+    function makeClassList(initial = []) {
+      const set = new Set(initial);
+      return {
+        add: (...names) => names.forEach((n) => set.add(n)),
+        remove: (...names) => names.forEach((n) => set.delete(n)),
+        contains: (n) => set.has(n)
+      };
+    }
+
+    const listPane = { classList: makeClassList() };
+    const previewPane = { classList: makeClassList(['hidden', 'md:flex']) };
+    let loadHandler = null;
+    const mockFrame = {
+      srcdoc: '',
+      contentDocument: env.doc,
+      contentWindow: env.win,
+      getAttribute: () => null,
+      addEventListener(type, fn) { if (type === 'load') loadHandler = fn; },
+      removeEventListener(type, fn) { if (type === 'load' && loadHandler === fn) loadHandler = null; }
+    };
+
+    const els = new Map([
+      ['listPane', listPane],
+      ['previewPane', previewPane],
+      ['previewFrame', mockFrame]
+    ]);
+    const hostDoc = {
+      getElementById(id) {
+        if (!els.has(id)) {
+          els.set(id, { innerHTML: '', textContent: '', value: '', disabled: false, classList: makeClassList() });
+        }
+        return els.get(id);
+      },
+      querySelectorAll: () => []
+    };
+
+    const prevWindow = global.window;
+    global.window = { innerWidth: 375 };
+    try {
+      const ui = createDomUiAdapter(hostDoc);
+      const rawHtml = '<!DOCTYPE html><html><body><div>RAW</div></body></html>';
+
+      // 1) setPreviewContent は生 HTML 非改変
+      ui.setPreviewContent(rawHtml);
+      assert.strictEqual(mockFrame.srcdoc, rawHtml);
+
+      // load 前の IDLE 状態での switchMobileView は安全 no-op（例外なし・過剰走査なし）
+      ui.switchMobileView('list');
+      assert.strictEqual(table.getAttribute('data-hv-scroll-table'), null);
+
+      // 非表示中に load 発火 -> その後 switchMobileView('preview') で可視遷移して即時 refresh が走ること
+      loadHandler();
+      // いったんテーブルを追加して非表示時未安定を模擬
+      const delayedTable = env.createElement('TABLE');
+      delayedTable.scrollWidth = 520;
+      delayedTable.setRect({ width: 520, height: 50, left: 0, right: 520, top: 0, bottom: 50 });
+      env.body.appendChild(delayedTable);
+
+      ui.switchMobileView('preview');
+      assert.strictEqual(previewPane.classList.contains('hidden'), false);
+      assert.strictEqual(previewPane.classList.contains('w-full'), true);
+      assert.strictEqual(delayedTable.parentNode.getAttribute('data-hv-table-wrapper'), '1', 'hidden->可視遷移で即時 refresh が実行されること');
+
+      // 2) スマホ preview 表示状態から PC 幅復帰 (innerWidth=1024) -> w-full が除去されること
+      global.window.innerWidth = 1024;
+      ui.switchMobileView(ui.getCurrentMobileView());
+      assert.strictEqual(previewPane.classList.contains('w-full'), false, 'PC 復帰時に previewPane から w-full が除去されること');
+      assert.strictEqual(previewPane.classList.contains('flex'), true);
+
+      // 3) resetPreview() で srcdoc クリア & 内部リスナー解除されること
+      ui.resetPreview();
+      assert.strictEqual(mockFrame.srcdoc, '');
+      assert.strictEqual(env.doc.getListenerCount('toggle', true), 0);
+    } finally {
+      global.window = prevWindow;
+    }
+  });
+
+  it('P1回帰: Flex/Grid 子 div 内包の単一要素 (a/span/code) 長大トークンと伸び切り親 rootSpace 上界キャップおよび非破壊対照が機能すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+    const longUrl = 'https://example.com/' + 'a'.repeat(120);
+    const longToken = 'X'.repeat(140);
+
+    // Case A〜C: Flex 子 div (flex: 1) > a / span / code（実測で親 div 自体が 744〜880px へ伸びた中間状態も模擬）
+    const flexBox = env.createElement('DIV');
+    flexBox.setComputedStyle({ display: 'flex' });
+    flexBox.clientWidth = 375;
+    flexBox.setRect({ width: 375, height: 200, left: 0, right: 375, top: 0, bottom: 200 });
+    env.body.appendChild(flexBox);
+
+    function makeFlexCase(childTag, text, extendedW, isLink) {
+      const wrapDiv = env.createElement('DIV');
+      wrapDiv.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: 'auto' });
+      wrapDiv.clientWidth = extendedW;
+      wrapDiv.scrollWidth = extendedW;
+      wrapDiv.setRect({ width: extendedW, height: 30, left: 0, right: extendedW, top: 0, bottom: 30 });
+
+      const inner = env.createElement(childTag);
+      if (isLink) inner.setAttribute('href', text);
+      inner.appendChild(env.createTextNode(text));
+      inner.scrollWidth = extendedW;
+      inner.setRect({ width: extendedW, height: 20, left: 0, right: extendedW, top: 0, bottom: 20 });
+
+      wrapDiv.appendChild(inner);
+      flexBox.appendChild(wrapDiv);
+      return { wrapDiv, inner };
+    }
+
+    const caseA = makeFlexCase('A', longUrl, 744, true);
+    const caseB = makeFlexCase('SPAN', longToken, 810, false);
+    const caseC = makeFlexCase('CODE', longToken, 860, false);
+
+    // 対照1: 単一テキストのみの小型ラベル div（flex: 1 でも要素子 0・幅小なので除外維持）
+    const labelDiv = env.createElement('DIV');
+    labelDiv.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: 'auto' });
+    labelDiv.clientWidth = 60;
+    labelDiv.scrollWidth = 60;
+    labelDiv.setRect({ width: 60, height: 20, left: 0, right: 60, top: 0, bottom: 20 });
+    labelDiv.appendChild(env.createTextNode('Status'));
+    flexBox.appendChild(labelDiv);
+
+    // 対照2: flex-shrink: 0 固定幅（子要素ありでも Phase 1 除外維持）
+    const fixedWrap = env.createElement('DIV');
+    fixedWrap.setComputedStyle({ display: 'block', flexShrink: '0', width: '120px' });
+    fixedWrap.clientWidth = 120;
+    fixedWrap.scrollWidth = 120;
+    fixedWrap.setRect({ width: 120, height: 20, left: 0, right: 120, top: 0, bottom: 20 });
+    const fixedSpan = env.createElement('SPAN');
+    fixedSpan.appendChild(env.createTextNode('FixedLabel'));
+    fixedSpan.scrollWidth = 100;
+    fixedSpan.setRect({ width: 100, height: 20, left: 0, right: 100, top: 0, bottom: 20 });
+    fixedWrap.appendChild(fixedSpan);
+    flexBox.appendChild(fixedWrap);
+
+    // Case D〜F: Grid 子 div > a / span / code（min-width: auto で 780〜945px へ膨張したケース）
+    const gridBox = env.createElement('DIV');
+    gridBox.setComputedStyle({ display: 'grid' });
+    gridBox.clientWidth = 375;
+    gridBox.setRect({ width: 375, height: 200, left: 0, right: 375, top: 200, bottom: 400 });
+    env.body.appendChild(gridBox);
+
+    function makeGridCase(childTag, text, extendedW, isLink) {
+      const cellDiv = env.createElement('DIV');
+      cellDiv.setComputedStyle({ display: 'block', minWidth: 'auto' });
+      cellDiv.clientWidth = extendedW;
+      cellDiv.scrollWidth = extendedW;
+      cellDiv.setRect({ width: extendedW, height: 30, left: 80, right: 80 + extendedW, top: 0, bottom: 30 });
+
+      const inner = env.createElement(childTag);
+      if (isLink) inner.setAttribute('href', text);
+      inner.appendChild(env.createTextNode(text));
+      inner.scrollWidth = extendedW;
+      inner.setRect({ width: extendedW, height: 20, left: 80, right: 80 + extendedW, top: 0, bottom: 20 });
+
+      cellDiv.appendChild(inner);
+      gridBox.appendChild(cellDiv);
+      return { cellDiv, inner };
+    }
+
+    const caseD = makeGridCase('A', longUrl, 780, true);
+    const caseE = makeGridCase('SPAN', longToken, 880, false);
+    const caseF = makeGridCase('CODE', longToken, 945, false);
+
+    // 対照3: 短文の Grid 子 div > span（超過していないため非付与）
+    const shortGridCell = env.createElement('DIV');
+    shortGridCell.setComputedStyle({ display: 'block', minWidth: 'auto' });
+    shortGridCell.clientWidth = 100;
+    shortGridCell.scrollWidth = 100;
+    shortGridCell.setRect({ width: 100, height: 20, left: 0, right: 100, top: 0, bottom: 20 });
+    const shortSpan = env.createElement('SPAN');
+    shortSpan.appendChild(env.createTextNode('ok'));
+    shortSpan.scrollWidth = 20;
+    shortSpan.setRect({ width: 20, height: 20, left: 0, right: 20, top: 0, bottom: 20 });
+    shortGridCell.appendChild(shortSpan);
+    gridBox.appendChild(shortGridCell);
+
+    // 対照4: カルーセル内 div > a（長大 URL でもカルーセル境界保護により非破壊）
+    const carousel = env.createElement('DIV');
+    carousel.setComputedStyle({ display: 'flex', overflowX: 'auto' });
+    const carCard = env.createElement('DIV');
+    carCard.setComputedStyle({ display: 'block', flexGrow: '1' });
+    carCard.clientWidth = 600;
+    carCard.scrollWidth = 600;
+    carCard.setRect({ width: 600, height: 30, left: 0, right: 600, top: 0, bottom: 30 });
+    const carLink = env.createElement('A');
+    carLink.setAttribute('href', longUrl);
+    carLink.appendChild(env.createTextNode(longUrl));
+    carLink.setRect({ width: 600, height: 20, left: 0, right: 600, top: 0, bottom: 20 });
+    carCard.appendChild(carLink);
+    carousel.appendChild(carCard);
+    env.body.appendChild(carousel);
+
+    const rep = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep.applied, true);
+
+    [caseA, caseB, caseC].forEach((c, idx) => {
+      assert.strictEqual(c.wrapDiv.getAttribute('data-hv-minwidth-zero'), '1', `Flex Case ${idx} の親 div に minwidth-zero が付与されること`);
+      assert.strictEqual(c.inner.getAttribute('data-hv-wrap-text'), '1', `Flex Case ${idx} の内側要素に wrap-text が付与されること`);
+    });
+    [caseD, caseE, caseF].forEach((c, idx) => {
+      assert.strictEqual(c.cellDiv.getAttribute('data-hv-minwidth-zero'), '1', `Grid Case ${idx} の親 div に minwidth-zero が付与されること`);
+      assert.strictEqual(c.inner.getAttribute('data-hv-wrap-text'), '1', `Grid Case ${idx} の内側要素に wrap-text が付与されること`);
+    });
+
+    assert.strictEqual(labelDiv.getAttribute('data-hv-minwidth-zero'), null, '単一テキスト UI ラベルは引き続き除外されること');
+    assert.strictEqual(fixedWrap.getAttribute('data-hv-minwidth-zero'), null, 'flex-shrink:0 固定枠は除外されること');
+    assert.strictEqual(fixedSpan.getAttribute('data-hv-wrap-text'), null);
+    assert.strictEqual(shortGridCell.getAttribute('data-hv-minwidth-zero'), null);
+    assert.strictEqual(shortSpan.getAttribute('data-hv-wrap-text'), null);
+    assert.strictEqual(carCard.getAttribute('data-hv-minwidth-zero'), null, 'カルーセル内枠は非破壊であること');
+    assert.strictEqual(carLink.getAttribute('data-hv-wrap-text'), null, 'カルーセル内リンクは非破壊であること');
+  });
+
+  it('TST-035補強: createAppController.reloadPreview (50msタイマー) と連続切替の結合レースで旧世代が誤適用されないこと', async () => {
+    const StorageMod = require(path.join(ROOT_DIR, 'js/storage.js'));
+    const FolderResolverMod = require(path.join(ROOT_DIR, 'js/folder-resolver.js'));
+    const ConfigMod = require(path.join(ROOT_DIR, 'js/config.js'));
+    const AuthMod = require(path.join(ROOT_DIR, 'js/auth.js'));
+    const DriveApiMod = require(path.join(ROOT_DIR, 'js/drive-api.js'));
+    const PickerMod = require(path.join(ROOT_DIR, 'js/picker.js'));
+    const { createAppController } = require(path.join(ROOT_DIR, 'js/app.js'));
+
+    const store = createMockStorage();
+    store.set(StorageMod.STORAGE_KEYS.APP_CONFIG, JSON.stringify({ clientId: 'cid-race', defaultFolderId: 'fld_race' }));
+
+    const envA = createTestDom({ viewportWidth: 375 });
+    const tableA = envA.createElement('TABLE');
+    tableA.scrollWidth = 600;
+    tableA.setRect({ width: 600, height: 40, left: 0, right: 600, top: 0, bottom: 40 });
+    envA.body.appendChild(tableA);
+
+    const envE = createTestDom({ viewportWidth: 375 });
+    const tableE = envE.createElement('TABLE');
+    tableE.scrollWidth = 640;
+    tableE.setRect({ width: 640, height: 40, left: 0, right: 640, top: 0, bottom: 40 });
+    envE.body.appendChild(tableE);
+
+    const htmlById = {
+      file_A: '<html><body>HTML_A</body></html>',
+      file_B: '<html><body>HTML_B</body></html>',
+      file_E: '<html><body>HTML_E</body></html>'
+    };
+    const domByHtml = new Map([
+      [htmlById.file_A, envA],
+      [htmlById.file_E, envE]
+    ]);
+
+    function makeClassList(initial = []) {
+      const set = new Set(initial);
+      return {
+        add: (...names) => names.forEach((n) => set.add(n)),
+        remove: (...names) => names.forEach((n) => set.delete(n)),
+        contains: (n) => set.has(n)
+      };
+    }
+
+    let loadFn = null;
+    const mockFrame = {
+      srcdoc: '',
+      contentDocument: null,
+      contentWindow: null,
+      getAttribute: () => null,
+      addEventListener(type, fn) { if (type === 'load') loadFn = fn; },
+      removeEventListener(type, fn) { if (type === 'load' && loadFn === fn) loadFn = null; }
+    };
+
+    const els = new Map([
+      ['listPane', { classList: makeClassList() }],
+      ['previewPane', { classList: makeClassList(['hidden', 'md:flex']) }],
+      ['previewFrame', mockFrame]
+    ]);
+    const hostDoc = {
+      getElementById(id) {
+        if (!els.has(id)) {
+          els.set(id, { innerHTML: '', textContent: '', value: '', disabled: false, classList: makeClassList(), dataset: {}, style: {} });
+        }
+        return els.get(id);
+      },
+      createElement() {
+        return { innerHTML: '', textContent: '', dataset: {}, className: '', addEventListener() {}, appendChild() {} };
+      },
+      querySelectorAll: () => []
+    };
+
+    const authService = AuthMod.createAuthService({
+      getGoogleOAuth2: () => ({
+        initTokenClient: (cfg) => ({
+          requestAccessToken: () => cfg.callback({ access_token: 'tok-race', expires_in: 3600 })
+        })
+      })
+    });
+
+    const driveApi = DriveApiMod.createDriveApiClient({
+      getAccessToken: () => authService.getValidToken(),
+      fetchImpl: async (url) => {
+        if (url.includes('/files/fld_race?')) {
+          return createMockResponse(200, { id: 'fld_race', name: 'Race Folder', mimeType: 'application/vnd.google-apps.folder', trashed: false });
+        }
+        if (url.includes('/files/file_A?')) return createMockResponse(200, htmlById.file_A);
+        if (url.includes('/files/file_B?')) return createMockResponse(200, htmlById.file_B);
+        if (url.includes('/files/file_E?')) return createMockResponse(200, htmlById.file_E);
+        return createMockResponse(200, { files: [] });
+      }
+    });
+
+    const prevWin = global.window;
+    global.window = { innerWidth: 1024 };
+    try {
+      const ui = createDomUiAdapter(hostDoc);
+      const controller = createAppController({
+        configProvider: ConfigMod,
+        storage: store,
+        storageKeys: StorageMod.STORAGE_KEYS,
+        folderResolver: FolderResolverMod,
+        authService,
+        driveApi,
+        pickerService: PickerMod.createPickerService({ getGapi: () => null, getGooglePicker: () => null }),
+        ui,
+        getSearchString: () => ''
+      });
+
+      controller.init();
+      await authService.signIn();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // file_A を表示して安定化（envA が ACTIVE_DOCUMENT）
+      await controller.selectFile({ id: 'file_A', name: 'a.html' });
+      assert.strictEqual(mockFrame.srcdoc, htmlById.file_A);
+      mockFrame.contentDocument = envA.doc;
+      mockFrame.contentWindow = envA.win;
+      loadFn();
+      assert.strictEqual(envA.doc.getListenerCount('toggle', true), 1);
+
+      // reloadPreview()（50ms タイマー予約）直後に file_B -> file_E へ高速連続切替
+      controller.reloadPreview();
+      assert.strictEqual(mockFrame.srcdoc, '', 'reloadPreview 直後は srcdoc がクリアされること');
+      assert.strictEqual(envA.doc.getListenerCount('toggle', true), 0, 'reloadPreview 時 reset で envA リスナーが即解放されること');
+
+      const pB = controller.selectFile({ id: 'file_B', name: 'b.html' });
+      const pE = controller.selectFile({ id: 'file_E', name: 'e.html' });
+      await Promise.all([pB, pE]);
+
+      // 50ms タイマー満了後も最新 currentRawHtml (HTML_E) が維持され、envA が復活しないこと
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(mockFrame.srcdoc, htmlById.file_E);
+      const targetEnv = domByHtml.get(mockFrame.srcdoc);
+      mockFrame.contentDocument = targetEnv.doc;
+      mockFrame.contentWindow = targetEnv.win;
+      loadFn();
+
+      assert.strictEqual(envA.doc.getListenerCount('toggle', true), 0, '旧 HTML_A のリスナーが 0 のままであること');
+      assert.strictEqual(envE.doc.getListenerCount('toggle', true), 1, '最新 HTML_E のリスナーが重複なく 1 件のみ登録されること');
+      assert.strictEqual(tableE.parentNode.getAttribute('data-hv-table-wrapper'), '1', '最新 HTML_E のみが整合して安定化されること');
+      ui.resetPreview();
+    } finally {
+      global.window = prevWin;
+    }
+  });
+
+  it('TST-037補強: 100ms 共有デバウンス満了から rAF 連鎖実行、および requestAnimationFrame 未定義時の setTimeout(..., 16) フォールバックが動作すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+    const table = env.createElement('TABLE');
+    table.scrollWidth = 580;
+    table.setRect({ width: 580, height: 40, left: 0, right: 580, top: 0, bottom: 40 });
+    env.body.appendChild(table);
+
+    let frameLoad = null;
+    let moInstance = null;
+    const timers = [];
+    const rafs = [];
+    let tSeq = 1;
+    let rSeq = 1;
+
+    class MockMO {
+      constructor(cb) { this.cb = cb; moInstance = this; }
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    }
+
+    const mockFrame = {
+      srcdoc: '<html><body><p>raf</p></body></html>',
+      contentDocument: env.doc,
+      contentWindow: env.win,
+      getAttribute: () => null,
+      addEventListener(type, fn) { if (type === 'load') frameLoad = fn; },
+      removeEventListener(type, fn) { if (type === 'load' && frameLoad === fn) frameLoad = null; }
+    };
+
+    // 1) 100ms デバウンス満了 -> rAF 連鎖実行
+    const handle1 = PreviewStabilizer.attachPreviewFrame(mockFrame, {
+      MutationObserver: MockMO,
+      setTimeout: (fn, ms) => {
+        const entry = { id: tSeq++, fn, ms, cleared: false };
+        timers.push(entry);
+        return entry.id;
+      },
+      clearTimeout: (id) => {
+        const entry = timers.find((x) => x.id === id);
+        if (entry) entry.cleared = true;
+      },
+      requestAnimationFrame: (fn) => {
+        const entry = { id: rSeq++, fn, cancelled: false };
+        rafs.push(entry);
+        return entry.id;
+      },
+      cancelAnimationFrame: (id) => {
+        const entry = rafs.find((x) => x.id === id);
+        if (entry) entry.cancelled = true;
+      }
+    });
+
+    frameLoad();
+    let csCalls = 0;
+    const origGetCs = env.win.getComputedStyle;
+    env.win.getComputedStyle = env.doc.getComputedStyle = (el) => { csCalls++; return origGetCs(el); };
+
+    // style / class / resize を連打
+    moInstance.cb([{ type: 'attributes', attributeName: 'style' }]);
+    moInstance.cb([{ type: 'attributes', attributeName: 'class' }]);
+    env.win.dispatch('resize');
+
+    const activeDebounces = timers.filter((t) => !t.cleared);
+    assert.strictEqual(activeDebounces.length, 1);
+    assert.strictEqual(activeDebounces[0].ms, 100);
+    assert.strictEqual(rafs.length, 0, '100ms デバウンス満了前は rAF がまだ予約されないこと');
+
+    // 100ms タイマー満了を実行 -> rAF が 1 個連鎖予約される（まだ安定化は実行されない）
+    activeDebounces[0].fn();
+    assert.strictEqual(csCalls, 0, '100ms タイマー満了直後ではなく rAF 内で実行されること');
+    assert.strictEqual(rafs.filter((r) => !r.cancelled).length, 1);
+
+    // rAF 実行 -> 安定化が 1 回だけ実行される
+    rafs[0].fn();
+    assert.ok(csCalls > 0, 'rAF コールバックで安定化が実行されること');
+    handle1.destroy();
+
+    // 2) requestAnimationFrame 未定義環境での setTimeout(..., 16) フォールバック検証
+    const prevWin = global.window;
+    const prevRaf = global.requestAnimationFrame;
+    const prevCancelRaf = global.cancelAnimationFrame;
+    global.window = undefined;
+    global.requestAnimationFrame = undefined;
+    global.cancelAnimationFrame = undefined;
+
+    const fbTimers = [];
+    let fbSeq = 1;
+    try {
+      const handle2 = PreviewStabilizer.attachPreviewFrame(mockFrame, {
+        MutationObserver: MockMO,
+        setTimeout: (fn, ms) => {
+          const entry = { id: fbSeq++, fn, ms, cleared: false };
+          fbTimers.push(entry);
+          return entry.id;
+        },
+        clearTimeout: (id) => {
+          const entry = fbTimers.find((x) => x.id === id);
+          if (entry) entry.cleared = true;
+        }
+      });
+
+      frameLoad();
+      env.doc.dispatch('toggle', { type: 'toggle' }, true);
+      const active16 = fbTimers.filter((t) => !t.cleared);
+      assert.strictEqual(active16.length, 1);
+      assert.strictEqual(active16[0].ms, 16, 'rAF 不在時は setTimeout(..., 16) へフォールバックすること');
+
+      // reset() で 16ms フォールバックタイマーも確実にキャンセルされること
+      handle2.reset();
+      assert.strictEqual(active16[0].cleared, true);
+
+      // 再ロード後に 16ms タイマー満了を実行して安定化が動作すること
+      frameLoad();
+      csCalls = 0;
+      env.doc.dispatch('toggle', { type: 'toggle' }, true);
+      const next16 = fbTimers.filter((t) => !t.cleared);
+      assert.strictEqual(next16.length, 1);
+      assert.strictEqual(next16[0].ms, 16);
+      next16[0].fn();
+      assert.ok(csCalls > 0, '16ms フォールバックタイマー実行で安定化が完了すること');
+      handle2.destroy();
+    } finally {
+      global.window = prevWin;
+      global.requestAnimationFrame = prevRaf;
+      global.cancelAnimationFrame = prevCancelRaf;
+    }
+  });
+
+  it('TST-034補強: Node vm サンドボックス（module/exports なし・window のみ）で UMD ブラウザグローバル公開が動作すること', () => {
+    const src = fs.readFileSync(path.join(ROOT_DIR, 'js/preview-stabilizer.js'), 'utf8');
+    const browserWindow = {};
+    const sandbox = {
+      window: browserWindow,
+      globalThis: browserWindow
+    };
+    vm.runInNewContext(src, sandbox, { filename: 'js/preview-stabilizer.js' });
+
+    assert.ok(browserWindow.HttpViewer, 'window.HttpViewer 名前空間が作成されること');
+    const Mod = browserWindow.HttpViewer.PreviewStabilizer;
+    assert.ok(Mod, 'window.HttpViewer.PreviewStabilizer が公開されること');
+    assert.strictEqual(Mod.STYLE_ELEMENT_ID, 'http-viewer-preview-stabilizer');
+    assert.strictEqual(typeof Mod.ensureBaseStyles, 'function');
+    assert.strictEqual(typeof Mod.stabilizeDocument, 'function');
+    assert.strictEqual(typeof Mod.attachPreviewFrame, 'function');
+
+    const env = createTestDom({ viewportWidth: 375 });
+    const styleEl = Mod.ensureBaseStyles(env.doc);
+    assert.ok(styleEl);
+    assert.strictEqual(Mod.attachPreviewFrame({ srcdoc: '' }).isAttached, false);
+  });
+
+  it('TST-032補強: SVG/SCRIPT/STYLE/TEMPLATE/NOSCRIPT/display:none/閉鎖DETAILS 計6000超子孫を BFS 枝刈りし末尾可視要素まで安定化すること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+
+    const svgEl = env.createElement('SVG');
+    const scriptEl = env.createElement('SCRIPT');
+    const styleEl = env.createElement('STYLE');
+    const templateEl = env.createElement('TEMPLATE');
+    const noscriptEl = env.createElement('NOSCRIPT');
+    const hiddenBlock = env.createElement('DIV');
+    hiddenBlock.setComputedStyle({ display: 'none' });
+    const closedDetails = env.createElement('DETAILS');
+    closedDetails.open = false;
+    const summaryEl = env.createElement('SUMMARY');
+    closedDetails.appendChild(summaryEl);
+
+    const prunedDescendants = [];
+    const containers = [svgEl, scriptEl, styleEl, templateEl, noscriptEl, hiddenBlock, closedDetails];
+    for (let i = 0; i < 900; i++) {
+      for (const parent of containers) {
+        const child = env.createElement('DIV');
+        child.setComputedStyle({ display: 'block', flexGrow: '1' });
+        child.scrollWidth = 700;
+        child.setRect({ width: 700, height: 20, left: 0, right: 700, top: 0, bottom: 20 });
+        parent.appendChild(child);
+        prunedDescendants.push(child);
+      }
+    }
+
+    containers.forEach((c) => env.body.appendChild(c));
+
+    // 末尾に可視 details + 超過裸 table を配置
+    const openDetails = env.createElement('DETAILS');
+    openDetails.open = true;
+    const openSummary = env.createElement('SUMMARY');
+    const trailingTable = env.createElement('TABLE');
+    trailingTable.scrollWidth = 650;
+    trailingTable.setRect({ width: 650, height: 50, left: 0, right: 650, top: 0, bottom: 50 });
+    openDetails.appendChild(openSummary);
+    openDetails.appendChild(trailingTable);
+    env.body.appendChild(openDetails);
+
+    const rep = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep.applied, true);
+    assert.strictEqual(rep.truncated, false, '6,300個の枝刈り対象子孫が走査上限 5,000 を消費しないこと');
+    assert.ok(rep.scannedCount < 30, `実走査数が最小に抑えられること (実測 ${rep.scannedCount})`);
+    assert.strictEqual(trailingTable.parentNode.getAttribute('data-hv-table-wrapper'), '1', '末尾可視要素まで安定化されること');
+
+    for (const d of prunedDescendants) {
+      assert.strictEqual(d.getAttribute('data-hv-minwidth-zero'), null);
+      assert.strictEqual(d.getAttribute('data-hv-scroll-table'), null);
+      assert.strictEqual(d.getAttribute('data-hv-wrap-text'), null);
+    }
+  });
+
+  it('FND-001回帰: inline-block 等 Phase 1 対象外の伸び切り親 (550px) 配下の裸 table/pre が rootSpace キャップで保護・維持され、カルーセル/ラッパー内は非破壊であること', () => {
+    const env = createTestDom({ viewportWidth: 375 });
+
+    // Phase 1 対象外の伸び切った shrink-to-fit / inline-block 親 (clientWidth=550, rect.width=550)
+    const inlineBlockParent = env.createElement('DIV');
+    inlineBlockParent.setComputedStyle({ display: 'inline-block' });
+    inlineBlockParent.clientWidth = 550;
+    inlineBlockParent.scrollWidth = 550;
+    inlineBlockParent.setRect({ width: 550, height: 300, left: 0, right: 550, top: 0, bottom: 300 });
+    env.body.appendChild(inlineBlockParent);
+
+    // 1) Phase 2a で収まる裸超過 table (500px -> data-hv-scroll-table 付与後は 375px)
+    const bareTable = env.createElement('TABLE');
+    bareTable.clientWidth = 500;
+    bareTable.scrollWidth = 500;
+    bareTable.setRect(() => (
+      bareTable.hasAttribute('data-hv-scroll-table')
+        ? { width: 375, height: 40, left: 0, right: 375, top: 0, bottom: 40 }
+        : { width: 500, height: 40, left: 0, right: 500, top: 0, bottom: 40 }
+    ));
+    inlineBlockParent.appendChild(bareTable);
+
+    // 2) 詳細度負けして Phase 2a 後も 500px のままの裸 table -> Phase 2b ラップ発動
+    const strongTable = env.createElement('TABLE');
+    strongTable.clientWidth = 500;
+    strongTable.scrollWidth = 500;
+    strongTable.setRect({ width: 500, height: 40, left: 0, right: 500, top: 40, bottom: 80 });
+    inlineBlockParent.appendChild(strongTable);
+
+    // 3) 裸の超過 pre (550px)
+    const barePre = env.createElement('PRE');
+    barePre.clientWidth = 550;
+    barePre.scrollWidth = 550;
+    barePre.setRect({ width: 550, height: 30, left: 0, right: 550, top: 80, bottom: 110 });
+    inlineBlockParent.appendChild(barePre);
+
+    // 非破壊対照: 伸び切った環境内でも既存 .table-wrap やカルーセル配下は非破壊維持
+    const existingWrap = env.createElement('DIV');
+    existingWrap.setComputedStyle({ display: 'block', overflowX: 'auto' });
+    existingWrap.clientWidth = 550;
+    existingWrap.setRect({ width: 550, height: 60, left: 0, right: 550, top: 110, bottom: 170 });
+    const wrapTable = env.createElement('TABLE');
+    wrapTable.scrollWidth = 600;
+    wrapTable.setRect({ width: 600, height: 40, left: 0, right: 600, top: 110, bottom: 150 });
+    existingWrap.appendChild(wrapTable);
+    env.body.appendChild(existingWrap);
+
+    const carousel = env.createElement('DIV');
+    carousel.setComputedStyle({ display: 'flex', overflowX: 'auto' });
+    carousel.clientWidth = 550;
+    const carPre = env.createElement('PRE');
+    carPre.scrollWidth = 580;
+    carPre.setRect({ width: 580, height: 30, left: 0, right: 580, top: 170, bottom: 200 });
+    carousel.appendChild(carPre);
+    env.body.appendChild(carousel);
+
+    const rep1 = PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(rep1.applied, true);
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), '1', 'inline-block 伸び切り親配下の裸 table が保護されること');
+    assert.strictEqual(strongTable.parentNode.getAttribute('data-hv-table-wrapper'), '1', 'Phase 2b ポストチェックも rootSpace キャップでラップ発動すること');
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1', 'inline-block 伸び切り親配下の裸 pre が保護されること');
+    assert.strictEqual(wrapTable.getAttribute('data-hv-scroll-table'), null, '既存ラッパー内 table は非破壊であること');
+    assert.strictEqual(carPre.getAttribute('data-hv-scroll-pre'), null, 'カルーセル内 pre は非破壊であること');
+
+    // 再走査時（親が依然 550px でも rootSpace=375 キャップにより誤解除・誤アンラップされないこと）
+    const wrapper = strongTable.parentNode;
+    wrapper.clientWidth = 375;
+    wrapper.scrollWidth = 500;
+    wrapper.scrollLeft = 40;
+    bareTable.clientWidth = 375;
+    bareTable.scrollLeft = 30;
+    barePre.clientWidth = 375;
+    barePre.scrollLeft = 50;
+
+    PreviewStabilizer.stabilizeDocument(env.doc, { windowObj: env.win });
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), '1', '再走査時も親550pxに引きずられず保護維持すること');
+    assert.strictEqual(strongTable.parentNode, wrapper, 'Phase 2b 先行ステップでも誤アンラップされないこと');
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1', '再走査時も pre 保護維持すること');
+    assert.strictEqual(wrapper.scrollLeft, 40);
+    assert.strictEqual(bareTable.scrollLeft, 30);
+    assert.strictEqual(barePre.scrollLeft, 50);
+  });
+
+  it('FND-002対称境界: style.minWidth="auto"初期除外・position:absolute除外・barePre scrollLeft維持・table/pre単体マージン込み+1px/+2px境界が成立すること', () => {
+    // 1) Phase 1: UNRESOLVED-001 契約（style.minWidth='auto' 初期除外 / min-width:160px 除外 / 自己'0px'維持 / 後発'auto'解除）
+    //    および position: absolute 除外（minwidth-zero / wrap-text 非付与）
+    const env1 = createTestDom({ viewportWidth: 375 });
+    const flex = env1.createElement('DIV');
+    flex.setComputedStyle({ display: 'flex' });
+    flex.clientWidth = 375;
+    flex.setRect({ width: 375, height: 400, left: 0, right: 375, top: 0, bottom: 400 });
+    env1.body.appendChild(flex);
+
+    const inlineAutoEl = env1.createElement('DIV');
+    inlineAutoEl.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: 'auto' });
+    inlineAutoEl.style.minWidth = 'auto';
+    inlineAutoEl.appendChild(env1.createElement('P'));
+    flex.appendChild(inlineAutoEl);
+
+    const fixed160El = env1.createElement('DIV');
+    fixed160El.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: '160px' });
+    fixed160El.appendChild(env1.createElement('P'));
+    flex.appendChild(fixed160El);
+
+    const autoAppliedEl = env1.createElement('DIV');
+    autoAppliedEl.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: 'auto' });
+    autoAppliedEl.appendChild(env1.createElement('P'));
+    flex.appendChild(autoAppliedEl);
+
+    const absBox = env1.createElement('DIV');
+    absBox.setComputedStyle({ display: 'block', position: 'absolute', flexGrow: '1', minWidth: 'auto' });
+    absBox.scrollWidth = 700;
+    absBox.setRect({ width: 700, height: 40, left: 0, right: 700, top: 0, bottom: 40 });
+    const absLink = env1.createElement('A');
+    absLink.setAttribute('href', 'https://example.com/' + 'z'.repeat(120));
+    absLink.setComputedStyle({ display: 'inline', position: 'absolute' });
+    absLink.setRect({ width: 700, height: 20, left: 0, right: 700, top: 0, bottom: 20 });
+    absBox.appendChild(absLink);
+    flex.appendChild(absBox);
+
+    PreviewStabilizer.stabilizeDocument(env1.doc, { windowObj: env1.win });
+    assert.strictEqual(inlineAutoEl.getAttribute('data-hv-minwidth-zero'), null, '未付与時の style.minWidth="auto" 明示要素は除外されること');
+    assert.strictEqual(fixed160El.getAttribute('data-hv-minwidth-zero'), null, 'min-width: 160px 指定要素は除外されること');
+    assert.strictEqual(autoAppliedEl.getAttribute('data-hv-minwidth-zero'), '1', '未明示の伸長要素には付与されること');
+    assert.strictEqual(absBox.getAttribute('data-hv-minwidth-zero'), null, 'position: absolute 要素には minwidth-zero を付与しないこと');
+    assert.strictEqual(absLink.getAttribute('data-hv-wrap-text'), null, 'position: absolute 要素には wrap-text を付与しないこと');
+
+    // 再走査: 自己注入で cs.minWidth === '0px' になった場合は維持、その後 style.minWidth = 'auto' になったら解除
+    autoAppliedEl.setComputedStyle({ display: 'block', flexGrow: '1', minWidth: '0px' });
+    PreviewStabilizer.stabilizeDocument(env1.doc, { windowObj: env1.win });
+    assert.strictEqual(autoAppliedEl.getAttribute('data-hv-minwidth-zero'), '1', '既付与時の自己 0px は維持されること');
+
+    autoAppliedEl.style.minWidth = 'auto';
+    PreviewStabilizer.stabilizeDocument(env1.doc, { windowObj: env1.win });
+    assert.strictEqual(autoAppliedEl.getAttribute('data-hv-minwidth-zero'), null, '既付与後に style.minWidth="auto" が明示されたら解除されること');
+
+    // 2) Phase 2a: barePre の scrollLeft 維持および table / pre 単体の水平マージン込み +1px / +2px 解除境界
+    const env2 = createTestDom({ viewportWidth: 360 });
+    const panel = env2.createElement('DIV');
+    panel.clientWidth = 340;
+    panel.setRect({ width: 360, height: 600, left: 0, right: 360, top: 0, bottom: 600 });
+    panel.setComputedStyle({ display: 'block', paddingLeft: '10px', paddingRight: '10px' }); // availableWidth = 340
+    env2.body.appendChild(panel);
+
+    const bareTable = env2.createElement('TABLE');
+    bareTable.clientWidth = 340;
+    bareTable.scrollWidth = 520;
+    bareTable.setRect(() => (
+      bareTable.hasAttribute('data-hv-scroll-table')
+        ? { width: 340, height: 40, left: 10, right: 350, top: 0, bottom: 40 }
+        : { width: 520, height: 40, left: 10, right: 530, top: 0, bottom: 40 }
+    ));
+    panel.appendChild(bareTable);
+
+    const barePre = env2.createElement('PRE');
+    barePre.clientWidth = 340;
+    barePre.scrollWidth = 700;
+    barePre.setRect({ width: 340, height: 30, left: 10, right: 350, top: 50, bottom: 80 });
+    panel.appendChild(barePre);
+
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), '1');
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1');
+
+    // 超過継続中の再走査で barePre.scrollLeft が保持されること
+    barePre.scrollLeft = 95;
+    bareTable.scrollLeft = 45;
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(barePre.scrollLeft, 95, '再走査後も barePre.scrollLeft が保持されること');
+    assert.strictEqual(bareTable.scrollLeft, 45);
+
+    // 境界 +2px 超過（マージン左右各 10px = 計 20px + rect幅 322px = 342px > 340 + 1）
+    // -> barePre は data-hv-scroll-pre="1" 単体維持
+    // -> bareTable は Phase 2a で解除されず維持 -> さらに外枠幅が 342px 残存のため Phase 2b で data-hv-table-wrapper="1" へ救済昇格
+    barePre.setComputedStyle({ display: 'block', marginLeft: '10px', marginRight: '10px' });
+    barePre.clientWidth = 322;
+    barePre.scrollWidth = 322;
+    barePre.setRect({ width: 322, height: 30, left: 10, right: 332, top: 50, bottom: 80 });
+
+    // bareTable 単体維持の境界確認: 外枠はマージン込み +1px 以内 (321 + 20 = 341 <= 340 + 1) で Phase 2b 昇格せず、
+    // 内部スクロールのみ +2px 超過 (scrollWidth=323 vs clientWidth=321) なら data-hv-scroll-table="1" 単体のまま維持
+    bareTable.setComputedStyle({ display: 'block', marginLeft: '10px', marginRight: '10px' });
+    bareTable.clientWidth = 321;
+    bareTable.scrollWidth = 323;
+    bareTable.setRect({ width: 321, height: 40, left: 10, right: 331, top: 0, bottom: 40 });
+
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1', 'pre 単体マージン込み +2px 境界では解除されず維持されること');
+    assert.strictEqual(barePre.scrollLeft, 95);
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), '1', 'table 単体 +2px 内部超過時は Phase 2a のまま維持されること');
+    assert.strictEqual(bareTable.scrollLeft, 45);
+
+    // barePre も外枠マージン込み +1px (321 + 20 = 341) かつ scrollWidth +2px (323 vs 321) なら維持
+    barePre.clientWidth = 321;
+    barePre.scrollWidth = 323;
+    barePre.setRect({ width: 321, height: 30, left: 10, right: 331, top: 50, bottom: 80 });
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), '1', 'pre も scrollWidth > clientWidth + 1 なら維持されること');
+
+    // 両条件成立（マージン込み外枠 +1px 以内かつ scrollWidth <= clientWidth + 1 (322 vs 321)）-> table/pre ともに安全解除
+    bareTable.scrollWidth = 322;
+    barePre.scrollWidth = 322;
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(bareTable.getAttribute('data-hv-scroll-table'), null, 'table 単体 +1px 境界内両立時は安全解除されること');
+    assert.strictEqual(barePre.getAttribute('data-hv-scroll-pre'), null, 'pre 単体 +1px 境界内両立時は安全解除されること');
+
+    // 補足: table 外枠がマージン込み +2px (322 + 20 = 342 > 340 + 1) で残存超過した場合は Phase 2b ラッパーへ昇格保護されること
+    bareTable.setComputedStyle({ display: 'table', overflowX: 'visible', marginLeft: '10px', marginRight: '10px' });
+    bareTable.clientWidth = 322;
+    bareTable.scrollWidth = 322;
+    bareTable.setRect({ width: 322, height: 40, left: 10, right: 332, top: 0, bottom: 40 });
+    PreviewStabilizer.stabilizeDocument(env2.doc, { windowObj: env2.win });
+    assert.strictEqual(bareTable.parentNode.getAttribute('data-hv-table-wrapper'), '1', 'table 外枠マージン込み +2px 超過時は Phase 2b ラッパーへ昇格すること');
   });
 });
 
